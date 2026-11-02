@@ -20,21 +20,36 @@ try {
 } catch {}
 
 function connect() {
-  try { ws = new WebSocket(URL); } catch { scheduleReconnect(); return; }
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  let socket;
+  try { socket = new WebSocket(URL); } catch { scheduleReconnect(); return; }
+  ws = socket;
 
-  ws.onopen = () => { connected = true; connectedSince = Date.now(); try { ws.send(JSON.stringify({ hello: 'ext' })); } catch {} console.log('[chrome-bridge] connected'); };
-  ws.onclose = () => { connected = false; connectedSince = null; scheduleReconnect(); };
-  ws.onerror = () => { try { ws.close(); } catch {} };
+  socket.onopen = () => {
+    if (ws !== socket) return;
+    connected = true; connectedSince = Date.now();
+    try { socket.send(JSON.stringify({ hello: 'ext' })); } catch {}
+    console.log('[chrome-bridge] connected');
+  };
+  socket.onclose = () => {
+    if (ws !== socket) return;
+    ws = null; connected = false; connectedSince = null; scheduleReconnect();
+  };
+  socket.onerror = () => { try { socket.close(); } catch {} };
 
-  ws.onmessage = async (ev) => {
+  socket.onmessage = async (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     const { id, action, params } = msg;
+    if (typeof id !== 'string' || typeof action !== 'string' || !action) {
+      if (typeof id === 'string') { try { socket.send(JSON.stringify({ id, error: 'malformed command' })); } catch {} }
+      return;
+    }
     try {
       const result = await handle(action, params || {});
-      ws.send(JSON.stringify({ id, result }));
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, result }));
     } catch (e) {
-      ws.send(JSON.stringify({ id, error: String((e && e.message) || e) }));
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ id, error: String((e && e.message) || e) }));
     }
   };
 }

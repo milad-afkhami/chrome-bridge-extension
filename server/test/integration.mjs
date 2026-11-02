@@ -41,7 +41,7 @@ function connectFakeExt(handlers) {
 }
 
 const handlers = {
-  ping: () => ({ pong: true, version: '0.4.0', tabCount: 3, commandCount: 7, connectedSince: 1, lastAction: 'ping', lastActionAt: 2, now: 3 }),
+  ping: () => ({ pong: true, version: '0.5.0', tabCount: 3, commandCount: 7, connectedSince: 1, lastAction: 'ping', lastActionAt: 2, now: 3 }),
   exec: (p) => (p.viaDebugger ? 'DBG:' + p.code : 'MAIN:' + p.code),
   network_capture: (p) => (p.action === 'start'
     ? { ok: true, capturing: true, tabId: p.tabId, bodies: !!p.bodies }
@@ -76,6 +76,9 @@ try {
   check('close_tab description preserves pre-existing tabs',
     byName.close_tab?.description?.includes('pre-existing tab'));
   check('ping tool registered', !!byName.ping);
+  check('tool count remains stable and discoverable', tools.length === 20 && byName.list_tabs && byName.open_tab);
+  const explicitTabTools = ['exec', 'read', 'snapshot', 'click', 'fill', 'hover', 'wait_for', 'console_capture', 'navigate', 'close_tab', 'screenshot', 'press_key', 'select', 'emulate_media', 'upload_file'];
+  check('tab-targeting schemas require explicit tabId', explicitTabTools.every((name) => byName[name]?.inputSchema?.required?.includes('tabId')));
   check('exec exposes viaDebugger param', !!byName.exec?.inputSchema?.properties?.viaDebugger);
   check('network_capture exposes bodies param', !!byName.network_capture?.inputSchema?.properties?.bodies);
   check('screenshot exposes viewport params', !!byName.screenshot?.inputSchema?.properties?.width
@@ -92,7 +95,8 @@ try {
   const ping = jsonOf(await client.callTool({ name: 'ping', arguments: {} }));
   check('ping ok:true', ping.ok === true);
   check('ping reports server role', ping.server?.role === 'hub' && ping.server?.port === PORT);
-  check('ping round-trips to extension (pong)', ping.extension?.pong === true && ping.extension?.version === '0.4.0');
+  check('ping reports generic capability guarantees', ping.server?.capabilities?.explicitTabTargeting === true && ping.server?.capabilities?.activeTabFallback === false);
+  check('ping round-trips to extension (pong)', ping.extension?.pong === true && ping.extension?.version === '0.5.0');
 
   // 3. exec forwards viaDebugger
   console.log('\nexec viaDebugger forwarding:');

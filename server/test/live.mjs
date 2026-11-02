@@ -1,10 +1,10 @@
 // LIVE end-to-end QA against the REAL (reloaded) extension.
 // Spawns a controller (no BRIDGE_PORT → the live hub on 9223 owns the extension,
 // this instance forwards to it), then exercises the three new features for real:
-//   1. ping round-trips to the extension and reports v0.4.0 (proves the reload)
+//   1. ping round-trips to the extension and reports v0.5.0 (proves the reload)
 //   2. exec viaDebugger runs on a strict-CSP site where plain exec is blocked
 //   3. network_capture bodies returns a real response body
-// Needs: the extension reloaded to 0.4.0, Chrome running, internet.
+// Needs: the extension reloaded to 0.5.0, Chrome running, internet.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { fileURLToPath } from 'node:url';
@@ -37,15 +37,15 @@ try {
   await client.connect(transport);
   await sleep(600); // let the controller connect to the hub
 
-  // 1. ping — proves the extension is reloaded to 0.4.0
+  // 1. ping — proves the extension is reloaded to 0.5.0
   console.log('\n1. ping / health:');
   const ping = j(await callTool('ping'));
   console.log('   ' + JSON.stringify(ping).slice(0, 300));
   check('ping ok:true', ping.ok === true);
-  check('extension reloaded to 0.4.0', ping.extension?.version === '0.4.0', 'got ' + ping.extension?.version + ' (reload the extension at chrome://extensions)');
+  check('extension reloaded to 0.5.0', ping.extension?.version === '0.5.0', 'got ' + ping.extension?.version + ' (reload the extension at chrome://extensions)');
   check('ping reports tabCount', typeof ping.extension?.tabCount === 'number');
 
-  if (ping.extension?.version !== '0.4.0') throw new Error('extension not reloaded — aborting live tests');
+  if (ping.extension?.version !== '0.5.0') throw new Error('extension not reloaded — aborting live tests');
 
   // scratch tab for the CSP test (don't touch the user's real tabs)
   const opened = j(await callTool('open_tab', { url: 'https://github.com/', active: false }));

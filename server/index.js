@@ -15,6 +15,10 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { randomUUID } from 'node:crypto';
 
 const PORT = Number(process.env.BRIDGE_PORT || 9223);
+const ROUTE_TIMEOUT_MS = 70000; // covers the 60s debugger-backed tools plus teardown time
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  throw new Error(`Invalid BRIDGE_PORT: ${process.env.BRIDGE_PORT}`);
+}
 
 // A bug in one tool must never crash the bridge.
 process.on('uncaughtException', (e) => console.error('[chrome-bridge] uncaught:', (e && e.stack) || e));
@@ -23,22 +27,66 @@ process.on('unhandledRejection', (e) => console.error('[chrome-bridge] unhandled
 let role = 'starting'; // 'starting' | 'hub' | 'controller'
 let extSock = null; // hub: the extension WebSocket
 let hubSock = null; // controller: our WebSocket to the hub
-const localPending = new Map(); // our own tool calls: id -> {resolve, reject}
-const ctlPending = new Map(); // controller: cid -> {resolve, reject}
-const routes = new Map(); // hub: extReplyId -> {ctl, cid} for proxied controller calls
+let wss = null;
+let retryTimer = null;
+let shuttingDown = false;
+const localPending = new Map(); // our own tool calls: id -> {resolve, reject, timer}
+const ctlPending = new Map(); // controller: cid -> {resolve, reject, timer}
+const routes = new Map(); // hub: extReplyId -> {ctl, cid, timer} for proxied controller calls
 
-function safeSend(ws, obj) { try { ws.send(JSON.stringify(obj)); } catch {} }
+function safeSend(ws, obj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try { ws.send(JSON.stringify(obj)); return true; } catch { return false; }
+}
+
+function settle(map, id, error, result) {
+  const pending = map.get(id);
+  if (!pending) return false;
+  map.delete(id);
+  clearTimeout(pending.timer);
+  if (error) pending.reject(error instanceof Error ? error : new Error(String(error)));
+  else pending.resolve(result);
+  return true;
+}
+
+function rejectAll(map, message) {
+  for (const id of [...map.keys()]) settle(map, id, new Error(message));
+}
+
+function rejectRoutes(message) {
+  for (const [id, route] of [...routes]) {
+    routes.delete(id);
+    clearTimeout(route.timer);
+    safeSend(route.ctl, { t: 'reply', cid: route.cid, error: message });
+  }
+}
+
+function detachExtension(ws, message = 'extension disconnected') {
+  if (extSock !== ws) return;
+  extSock = null;
+  rejectAll(localPending, message);
+  rejectRoutes(message);
+}
 
 // ---------------- HUB ----------------
 function startHub() {
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: PORT });
-  wss.on('listening', () => { role = 'hub'; console.error(`[chrome-bridge] HUB on ws://127.0.0.1:${PORT}`); });
-  wss.on('error', (e) => {
-    if (e && e.code === 'EADDRINUSE') { try { wss.close(); } catch {} becomeController(); }
+  if (shuttingDown || wss) return;
+  const server = new WebSocketServer({ host: '127.0.0.1', port: PORT });
+  wss = server;
+  server.on('listening', () => { role = 'hub'; console.error(`[chrome-bridge] HUB on ws://127.0.0.1:${PORT}`); });
+  server.on('error', (e) => {
+    if (e && e.code === 'EADDRINUSE') {
+      try { server.close(); } catch {}
+      if (wss === server) wss = null;
+      becomeController();
+    }
     else console.error('[chrome-bridge] hub error:', e && e.message);
   });
-  wss.on('connection', (ws) => {
+  server.on('close', () => { if (wss === server) wss = null; });
+  server.on('connection', (ws) => {
+    const helloTimer = setTimeout(() => ws.close(), 5000);
     ws.once('message', (first) => {
+      clearTimeout(helloTimer);
       let m; try { m = JSON.parse(first.toString()); } catch { ws.close(); return; }
       if (m.hello === 'ext') attachExtension(ws);
       else if (m.hello === 'ctl') attachController(ws);
@@ -48,71 +96,100 @@ function startHub() {
 }
 
 function attachExtension(ws) {
+  if (extSock && extSock !== ws) {
+    const old = extSock;
+    detachExtension(old, 'extension connection replaced');
+    try { old.close(); } catch {}
+  }
   extSock = ws;
   console.error('[chrome-bridge] extension connected');
   ws.on('message', (buf) => {
     let m; try { m = JSON.parse(buf.toString()); } catch { return; }
     const local = localPending.get(m.id);
-    if (local) { localPending.delete(m.id); m.error ? local.reject(new Error(m.error)) : local.resolve(m.result); return; }
+    if (local) { settle(localPending, m.id, m.error ? new Error(m.error) : null, m.result); return; }
     const r = routes.get(m.id);
-    if (r) { routes.delete(m.id); safeSend(r.ctl, { t: 'reply', cid: r.cid, result: m.result, error: m.error }); }
+    if (r) {
+      routes.delete(m.id);
+      clearTimeout(r.timer);
+      safeSend(r.ctl, { t: 'reply', cid: r.cid, result: m.result, error: m.error });
+    }
   });
-  ws.on('close', () => { if (extSock === ws) extSock = null; });
-  ws.on('error', () => { if (extSock === ws) extSock = null; });
+  ws.on('close', () => detachExtension(ws));
+  ws.on('error', () => detachExtension(ws));
 }
 
 function attachController(ws) {
   ws.on('message', (buf) => {
-    let m; try { m = JSON.parse(buf.toString()); } catch { return; }
-    if (m.t !== 'cmd') return;
+    let m;
+    try { m = JSON.parse(buf.toString()); }
+    catch { safeSend(ws, { t: 'error', error: 'malformed JSON command' }); return; }
+    if (m.t !== 'cmd' || typeof m.cid !== 'string' || !m.cid || typeof m.action !== 'string' || !m.action) {
+      safeSend(ws, { t: 'error', cid: m.cid ?? null, error: 'invalid command envelope' });
+      return;
+    }
     if (!extSock || extSock.readyState !== WebSocket.OPEN) { safeSend(ws, { t: 'reply', cid: m.cid, error: 'extension not connected' }); return; }
     const id = randomUUID();
-    routes.set(id, { ctl: ws, cid: m.cid });
-    safeSend(extSock, { id, action: m.action, params: m.params });
-    setTimeout(() => { if (routes.has(id)) { routes.delete(id); safeSend(ws, { t: 'reply', cid: m.cid, error: 'timeout' }); } }, 35000);
+    const timer = setTimeout(() => {
+      if (!routes.has(id)) return;
+      routes.delete(id);
+      safeSend(ws, { t: 'reply', cid: m.cid, error: 'timeout' });
+    }, ROUTE_TIMEOUT_MS);
+    routes.set(id, { ctl: ws, cid: m.cid, timer });
+    if (!safeSend(extSock, { id, action: m.action, params: m.params && typeof m.params === 'object' ? m.params : {} })) {
+      routes.delete(id); clearTimeout(timer); safeSend(ws, { t: 'reply', cid: m.cid, error: 'extension disconnected' });
+    }
   });
-  ws.on('close', () => { for (const [id, r] of routes) if (r.ctl === ws) routes.delete(id); });
+  ws.on('close', () => {
+    for (const [id, r] of routes) if (r.ctl === ws) { routes.delete(id); clearTimeout(r.timer); }
+  });
 }
 
 // ---------------- CONTROLLER ----------------
 function becomeController() { role = 'controller'; connectToHub(); }
 
 function connectToHub() {
+  if (shuttingDown) return;
   let ws;
   try { ws = new WebSocket(`ws://127.0.0.1:${PORT}`); } catch { return retryBridge(); }
   ws.on('open', () => { hubSock = ws; safeSend(ws, { hello: 'ctl' }); console.error('[chrome-bridge] CONTROLLER connected to hub'); });
   ws.on('message', (buf) => {
     let m; try { m = JSON.parse(buf.toString()); } catch { return; }
-    if (m.t === 'reply') { const p = ctlPending.get(m.cid); if (p) { ctlPending.delete(m.cid); m.error ? p.reject(new Error(m.error)) : p.resolve(m.result); } }
+    if (m.t === 'reply') settle(ctlPending, m.cid, m.error ? new Error(m.error) : null, m.result);
   });
-  ws.on('close', () => { if (hubSock === ws) hubSock = null; retryBridge(); });
+  ws.on('close', () => {
+    if (hubSock !== ws) return;
+    hubSock = null;
+    rejectAll(ctlPending, 'hub disconnected');
+    retryBridge();
+  });
   ws.on('error', () => { try { ws.close(); } catch {} });
 }
 
 let retrying = false;
 function retryBridge() {
-  if (retrying || role === 'hub') return;
+  if (retrying || role === 'hub' || shuttingDown) return;
   retrying = true;
-  setTimeout(() => { retrying = false; role = 'starting'; startHub(); }, 800);
+  retryTimer = setTimeout(() => { retrying = false; retryTimer = null; role = 'starting'; startHub(); }, 800);
 }
 
 // ---------------- unified call for tool handlers ----------------
 function call(action, params = {}, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
+    if (shuttingDown) return reject(new Error('Chrome Bridge is shutting down.'));
     if (role === 'hub') {
       if (!extSock || extSock.readyState !== WebSocket.OPEN)
         return reject(new Error(`Chrome Bridge extension not connected (it auto-connects to ws://127.0.0.1:${PORT}).`));
       const id = randomUUID();
-      localPending.set(id, { resolve, reject });
-      safeSend(extSock, { id, action, params });
-      setTimeout(() => { if (localPending.has(id)) { localPending.delete(id); reject(new Error(`Timed out after ${timeoutMs}ms`)); } }, timeoutMs);
+      const timer = setTimeout(() => settle(localPending, id, new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
+      localPending.set(id, { resolve, reject, timer });
+      if (!safeSend(extSock, { id, action, params })) settle(localPending, id, new Error('extension disconnected'));
     } else if (role === 'controller') {
       if (!hubSock || hubSock.readyState !== WebSocket.OPEN)
         return reject(new Error('Chrome Bridge hub not reachable yet; retry in a moment.'));
       const cid = randomUUID();
-      ctlPending.set(cid, { resolve, reject });
-      safeSend(hubSock, { t: 'cmd', cid, action, params });
-      setTimeout(() => { if (ctlPending.has(cid)) { ctlPending.delete(cid); reject(new Error(`Timed out after ${timeoutMs}ms`)); } }, timeoutMs);
+      const timer = setTimeout(() => settle(ctlPending, cid, new Error(`Timed out after ${timeoutMs}ms`)), timeoutMs);
+      ctlPending.set(cid, { resolve, reject, timer });
+      if (!safeSend(hubSock, { t: 'cmd', cid, action, params })) settle(ctlPending, cid, new Error('hub disconnected'));
     } else {
       reject(new Error('Chrome Bridge starting up; retry in a moment.'));
     }
@@ -126,6 +203,15 @@ const TAB_LIFECYCLE_INSTRUCTIONS =
   'Tab lifecycle: if you create a tab with open_tab, close it with close_tab as soon as the ' +
   'browser task is complete. Never close a pre-existing tab discovered through list_tabs unless ' +
   'the user explicitly asks you to.';
+
+const BRIDGE_CAPABILITIES = {
+  toolDiscovery: 'MCP tools/list',
+  explicitTabTargeting: true,
+  activeTabFallback: false,
+  focusChanges: 'none unless explicitly requested (open_tab active:true) or the documented screenshot default-mode flash',
+  resultEnvelope: 'successful calls return an MCP content array; JSON values are text-encoded, screenshots are image content',
+  errorEnvelope: 'failed calls return an MCP error; bridge transport failures include a human-readable message',
+};
 
 const server = new McpServer(
   { name: 'chrome-bridge', version: '0.5.0' },
@@ -143,7 +229,7 @@ server.registerTool('ping',
     inputSchema: {},
   },
   async () => {
-    const serverInfo = { role, port: PORT };
+    const serverInfo = { role, port: PORT, capabilities: BRIDGE_CAPABILITIES };
     try {
       const ext = await call('ping', {}, 5000);
       return out({ ok: true, server: serverInfo, extension: ext });
@@ -457,9 +543,36 @@ console.error('[chrome-bridge] MCP up');
 
 // Exit when the parent (Claude Code) goes away — reliably. stdin EOF and signals
 // cover the normal cases; the ppid watch catches the rest (reparent to init).
-process.stdin.on('end', () => process.exit(0));
-process.stdin.on('close', () => process.exit(0));
-process.on('SIGINT', () => process.exit(0));
-process.on('SIGTERM', () => process.exit(0));
-const ppidWatch = setInterval(() => { if (process.ppid === 1) process.exit(0); }, 3000);
+let shutdownPromise = null;
+let ppidWatch = null;
+async function shutdown(reason = 'shutdown') {
+  if (shutdownPromise) return shutdownPromise;
+  shutdownPromise = (async () => {
+    shuttingDown = true;
+    role = 'starting';
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    rejectAll(localPending, `Chrome Bridge ${reason}`);
+    rejectAll(ctlPending, `Chrome Bridge ${reason}`);
+    rejectRoutes(`Chrome Bridge ${reason}`);
+    try { extSock?.close(); } catch {}
+    try { hubSock?.close(); } catch {}
+    if (wss) {
+      const serverToClose = wss;
+      for (const client of serverToClose.clients) { try { client.close(); } catch {} }
+      await new Promise((resolve) => {
+        try { serverToClose.close(() => resolve()); } catch { resolve(); }
+      });
+    }
+    try { await transport.close?.(); } catch {}
+    if (ppidWatch) clearInterval(ppidWatch);
+  })();
+  return shutdownPromise;
+}
+
+const exitCleanly = () => { void shutdown('stopped').finally(() => process.exit(0)); };
+process.stdin.on('end', exitCleanly);
+process.stdin.on('close', exitCleanly);
+process.on('SIGINT', exitCleanly);
+process.on('SIGTERM', exitCleanly);
+ppidWatch = setInterval(() => { if (process.ppid === 1) exitCleanly(); }, 3000);
 if (ppidWatch.unref) ppidWatch.unref();

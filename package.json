@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "prepare": "husky",
-    "test": "node server/test/integration.mjs"
+    "test": "node server/test/integration.mjs && node server/test/lifecycle.mjs"
   },
   "devDependencies": {
     "husky": "^9.1.7"

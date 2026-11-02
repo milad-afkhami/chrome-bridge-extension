@@ -1,6 +1,6 @@
 # Chrome Bridge (MCP)
 
-Let **Claude Code or Codex** drive your **real, everyday Chrome** — read pages, run JavaScript, navigate, screenshot,
+Let any MCP client drive your **real, everyday Chrome** — read pages, run JavaScript, navigate, screenshot,
 capture network, upload files, open/close tabs — **without stealing window focus** and (almost entirely)
 **without a debugger banner**.
 
@@ -8,11 +8,11 @@ Two parts:
 - `extension/` — an MV3 Chrome extension that auto-connects to a localhost WebSocket and executes
   commands. Reads/execs via `chrome.scripting` (MAIN world). Operates on any tab by `tabId`; never
   activates/raises a tab (the one exception: `screenshot` of a *background* tab briefly flashes it).
-- `server/` — a standard MCP **stdio** server (Node) that your agent (Claude Code or Codex) spawns; it
-  relays tool calls to the extension over `ws://127.0.0.1:9223`. Nothing in it is agent-specific — any
-  MCP-over-stdio client works; Claude Code and Codex are the two that are wired up and tested.
+- `server/` — a standard MCP **stdio** server (Node) that any MCP client can spawn as a child process; it
+  relays tool calls to the extension over `ws://127.0.0.1:9223`. The server has no client- or
+  application-specific concepts.
 
-## Tools (16)
+## Tools (20)
 
 **Every tab-targeting tool requires an explicit `tabId`** — get one from `list_tabs` (drive a tab
 that's already open) or `open_tab` (start fresh). The bridge **never** falls back to your focused tab,
@@ -84,6 +84,45 @@ you're working in. When the task is complete, the agent should use `close_tab` f
 with `open_tab`; it should never close a pre-existing tab found through `list_tabs` unless explicitly
 asked to do so.
 
+## Stable MCP contract
+
+The MCP `tools/list` response is the capability discovery mechanism. The `ping` tool also reports a
+generic `server.capabilities` object so a client can distinguish bridge health from extension health
+without guessing:
+
+```json
+{
+  "ok": true,
+  "server": {
+    "role": "hub",
+    "port": 9223,
+    "capabilities": {
+      "toolDiscovery": "MCP tools/list",
+      "explicitTabTargeting": true,
+      "activeTabFallback": false
+    }
+  },
+  "extension": { "pong": true, "tabCount": 3 }
+}
+```
+
+Every successful tool call uses the normal MCP result envelope (`content`). JSON results are one
+`text` content item containing JSON; `screenshot` returns one `image` content item. Failures are MCP
+errors (`isError`) with a human-readable message. A bridge transport failure is reported separately
+from a browser action failure, so clients can retry a disconnected hub or extension safely.
+
+Required inputs are part of the schemas returned by `tools/list`. Every tab-targeting operation
+requires the numeric `tabId` returned by `list_tabs` or `open_tab`; there is no focused-tab fallback.
+`open_tab` and `list_tabs` are the only operations that do not require a target tab (and `cookies`
+may use an explicit `url`). This rule is enforced in the extension as well as in the MCP schemas.
+
+The WebSocket wire messages are intentionally small and stable: the extension receives
+`{"id","action","params"}` and replies with `{"id","result"}` or `{"id","error"}`. A
+controller sends `{"t":"cmd","cid","action","params"}` to the hub and receives
+`{"t":"reply","cid","result"}` or `{"t":"reply","cid","error"}`. Malformed controller
+frames receive an explicit `t:"error"` envelope. This pass does not add protocol or package
+version negotiation.
+
 ## Install
 
 **1. Server deps**
@@ -118,6 +157,11 @@ server; the first to bind port `9223` becomes the **hub** (owns the single exten
 rest become **controllers** that forward over the same port (see *Architecture* below). So the two
 agents cooperate on one browser instead of fighting over it.
 
+Any other MCP client uses the same child-process contract: execute `node /absolute/path/to/server/index.js`,
+keep stdin/stdout reserved for MCP JSON-RPC, and read diagnostics from stderr. Set `BRIDGE_PORT` in
+the child environment to choose a different loopback WebSocket port; the extension's `PORT` constant
+must match and the extension must then be reloaded. The default is `9223`.
+
 **3. Load the extension in your real Chrome**
 - `chrome://extensions` → Developer mode → **Load unpacked** → select this repo's `extension/` folder.
 - Popup shows connection status + last action + command count. Auto-connects; no per-tab step.
@@ -134,15 +178,17 @@ Multiple server instances **cooperate** instead of fighting over the port:
 - the first to bind `9223` is the **HUB** and owns the single extension connection;
 - any later instance (another session, a `claude mcp list` probe) becomes a **CONTROLLER** that forwards
   its tool calls to the hub over the same port;
-- if the hub dies, a controller promotes itself.
+- if the hub dies, a controller promotes itself and accepts a reconnected extension.
 
-This permanently avoids the "two servers, extension talks to the wrong one" split-brain. Servers also
-exit when their parent (Claude Code) goes away (stdin EOF / signals / ppid reparent), so no orphans
-squat the port. A crash-guard (`uncaughtException`/`unhandledRejection`) ensures a bug in one tool can
-never take the bridge down.
+The hub rejects all pending local and forwarded calls when the extension disconnects. Controllers
+reject their pending calls when the hub disconnects, then retry election. Each command has a bounded
+timeout, and concurrent commands are tracked by independent IDs. Servers close their WebSocket
+listeners and sockets on stdin EOF or termination signals; a parent-process watch covers clients that
+disappear without closing stdin. A crash-guard (`uncaughtException`/`unhandledRejection`) logs a bug
+without taking down unrelated calls.
 
 ## Notes / limits
-- **Explicit tab targeting (v0.4):** every tab-targeting tool requires a `tabId` and there is **no
+- **Explicit tab targeting:** every tab-targeting tool requires a `tabId` and there is **no
   active-tab fallback** — a call without one errors instead of grabbing your focused tab. Sessions get
   a tab from `list_tabs` (existing) or `open_tab` (fresh). This is a hard guarantee in the extension,
   not just guidance, so "fresh work starts in a fresh tab" holds regardless of how the model behaves.
@@ -158,7 +204,11 @@ never take the bridge down.
   tab (brief flash-and-restore).
 - **Parallelism vs isolation:** drive many tabs in parallel by `tabId` (shared login); true isolation =
   `incognito` windows (separate cookies, logged out). For massive isolated fan-out, Playwright is better.
-- **Port:** override with `BRIDGE_PORT` env (must match `PORT` in `extension/background.js`).
+- **Port:** the server listens on `BRIDGE_PORT` (default `9223`) and binds loopback only. If you use a
+  non-default port, change the extension's `PORT` constant to the same value and reload the extension.
+- **Authentication:** loopback is the default trusted mode. The server does not expose a non-loopback
+  listener or application-specific authorization. A future shared-use mode can add a generic bridge
+  session/token handshake without changing browser tool semantics.
 
 ## Privacy
 The extension can see and act on every tab in your real profile. Tools only touch the tab you pass an
