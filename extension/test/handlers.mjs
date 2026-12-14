@@ -63,24 +63,33 @@ function createDomFixture() {
       getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
       setAttribute(k, v) { attrs.set(k, String(v)); },
       hasAttribute(k) { return attrs.has(k); },
-      getBoundingClientRect() { return opts.rect || { left: 10, top: 20, width: 100, height: 30 }; },
-      scrollIntoView() { this.scrolledIntoView = true; },
+      getBoundingClientRect() {
+        const r = typeof opts.rect === 'function' ? opts.rect() : (opts.rect || { left: 10, top: 20, width: 100, height: 30 });
+        return { left: r.left, top: r.top, width: r.width, height: r.height, right: r.left + r.width, bottom: r.top + r.height };
+      },
+      scrollIntoView() {
+        this.scrolledIntoView = true;
+        if (opts.onScrollIntoView) opts.onScrollIntoView(this);
+      },
       focus() { this.focused = true; },
       click() {
         this.clickedCount++;
+        if (this.disabled) return;
         if (this.tagName === 'INPUT' && (this.type === 'checkbox' || this.type === 'radio')) {
           this.checked = !this.checked;
         }
       },
       dispatchEvent(ev) { this.events.push(ev.type); },
       closest(sel) { return sel === 'form' ? this.form : null; },
+      getRootNode() { return this._rootNode || document; },
     };
     return el;
   };
 
   const form = { submitted: 0, requestSubmit() { this.submitted++; }, submit() { this.submitted++; } };
   const nameInput = makeEl('input', { id: 'name', type: 'text', value: 'initial', attrs: { placeholder: 'Name' }, form });
-  const passInput = makeEl('input', { id: 'pass', type: 'password', value: 'super-secret', attrs: { placeholder: 'Password' }, form });
+  const passInput = makeEl('input', { id: 'pass', type: 'password', value: 'super-secret', attrs: { type: 'password', value: 'attr-secret' }, form });
+  const submitInput = makeEl('input', { id: 'go-btn', type: 'submit', value: 'Go', attrs: { type: 'submit', value: 'Go' }, form });
   const countrySelect = makeEl('select', {
     id: 'country',
     value: 'us',
@@ -92,13 +101,25 @@ function createDomFixture() {
     form,
   });
   const agreeBox = makeEl('input', { id: 'agree', type: 'checkbox', checked: false, attrs: { type: 'checkbox' }, form });
+  const disabledBox = makeEl('input', { id: 'disabled-cb', type: 'checkbox', checked: false, disabled: true, attrs: { type: 'checkbox' }, form });
+  const fileInput = makeEl('input', { id: 'avatar', type: 'file', attrs: { type: 'file' }, form });
+  let offscreenY = 1500;
+  const offscreenTarget = makeEl('div', {
+    id: 'offscreen-drop',
+    rect: () => ({ left: 200, top: offscreenY, width: 100, height: 40 }),
+    onScrollIntoView: () => { offscreenY = 300; },
+  });
   const scroller = makeEl('div', { id: 'scroller', scrollWidth: 400, scrollHeight: 1500, clientWidth: 400, clientHeight: 300 });
   const host = makeEl('div', { id: 'shadow-host' });
   const shadowBtn = makeEl('button', { id: 'shadow-btn', innerText: 'Shadow Save', attrs: { 'aria-selected': 'true' } });
+  const shadowLabel = makeEl('label', { innerText: 'Shadow Email', attrs: { for: 'shadow-email' } });
+  const shadowEmail = makeEl('input', { id: 'shadow-email', type: 'email', value: '' });
 
   const matches = (el, sel) => {
     if (sel === '*') return true;
     if (sel.startsWith('#')) return el.id === sel.slice(1);
+    const tagAttrM = sel.match(/^([a-zA-Z]+)\[([^=\]]+)="([^"]*)"\]$/);
+    if (tagAttrM) return el.tagName.toLowerCase() === tagAttrM[1].toLowerCase() && el.getAttribute(tagAttrM[2]) === tagAttrM[3];
     const attrM = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
     if (attrM) return el.getAttribute(attrM[1]) === attrM[2];
     return el.tagName.toLowerCase() === sel.toLowerCase();
@@ -108,15 +129,18 @@ function createDomFixture() {
       for (const c of list) { out.push(c); collectAll(c.children, out); }
       return out;
     };
-    return {
+    const root = {
       children,
       querySelector(sel) { return collectAll(children).find((c) => matches(c, sel)) || null; },
       querySelectorAll(sel) { return collectAll(children).filter((c) => matches(c, sel)); },
+      getElementById(id) { return collectAll(children).find((c) => c.id === id) || null; },
     };
+    for (const c of collectAll(children)) c._rootNode = root;
+    return root;
   };
 
-  host.shadowRoot = makeRoot([shadowBtn]);
-  const body = makeRoot([nameInput, passInput, countrySelect, agreeBox, scroller, host]);
+  host.shadowRoot = makeRoot([shadowBtn, shadowLabel, shadowEmail]);
+  const body = makeRoot([nameInput, passInput, submitInput, countrySelect, agreeBox, disabledBox, fileInput, offscreenTarget, scroller, host]);
   const document = {
     body,
     documentElement: { scrollWidth: scrollState.width, scrollHeight: scrollState.height },
@@ -138,7 +162,8 @@ function createDomFixture() {
   };
   return {
     window, document, scrollState,
-    els: { form, nameInput, passInput, countrySelect, agreeBox, scroller, host, shadowBtn },
+    resetOffscreen: () => { offscreenY = 1500; offscreenTarget.scrolledIntoView = false; },
+    els: { form, nameInput, passInput, submitInput, countrySelect, agreeBox, disabledBox, fileInput, offscreenTarget, scroller, host, shadowBtn, shadowEmail },
   };
 }
 
@@ -166,7 +191,9 @@ const chromeMock = {
     onErrorOccurred: { addListener() {} },
   },
   tabs: {
-    query: async () => [{ id: 7, url: 'https://example.test/', title: 'Example', active: true }],
+    query: async () => [{ id: 7, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }],
+    get: async (tabId) => ({ id: tabId, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }),
+    captureVisibleTab: async () => { tabCalls.push({ fn: 'captureVisibleTab' }); return 'data:image/png;base64,VIS'; },
     update: async (tabId, opts) => { tabCalls.push({ fn: 'update', tabId, opts }); },
     goBack: async (tabId) => { tabCalls.push({ fn: 'goBack', tabId }); },
     goForward: async (tabId) => { tabCalls.push({ fn: 'goForward', tabId }); },
@@ -214,6 +241,10 @@ const chromeMock = {
       if (method === 'Runtime.evaluate') {
         const val = vm.runInNewContext(params.expression, { document: dom.document, window: dom.window });
         cb({ result: { value: val } });
+        return;
+      }
+      if (method === 'Page.captureScreenshot') {
+        cb({ data: 'CDP_PNG' });
         return;
       }
       cb({});
@@ -360,6 +391,91 @@ onDetachListener({ tabId: 7 });
 check('chrome.debugger.onDetach clears emulate state', !dbgRefs.has(7) && !deviceEmu.has(7));
 await checkRejects('emulate with only width (missing height) rejects', handle('emulate', { tabId: 7, width: 390 }), /both width and height/);
 await checkRejects('emulate with no overrides rejects', handle('emulate', { tabId: 7 }), /provide width\+height/);
+await checkRejects('emulate with width<=0 rejects', handle('emulate', { tabId: 7, width: 0, height: 800 }), /positive finite/);
+await checkRejects('emulate with invalid geolocation rejects', handle('emulate', { tabId: 7, geolocation: { latitude: 100, longitude: 0 } }), /latitude/);
+
+console.log('\nregression tests (security, scroll/drag/form/emulate interactions):');
+// 1. Password value attribute leak + ShadowRoot label + submit button value dedupe
+check('snapshot does NOT leak password HTML value attribute in accName', !snap.includes('attr-secret'));
+check('snapshot resolves <label for> inside ShadowRoot', snap.includes('textbox "Shadow Email"'));
+check('snapshot omits redundant [value=] on <input type="submit">', snap.includes('button "Go"') && !snap.includes('value="Go"'));
+
+// 2. scroll with container + amount only (no direction) & invalid direction/to
+dom.els.scroller.scrolledIntoView = false;
+dom.els.scroller.scrollTop = 0;
+const sContAmt = await handle('scroll', { tabId: 7, selector: '#scroller', amount: 250 });
+check('scroll container with amount (no direction) scrolls container instead of intoView', sContAmt.ok && sContAmt.scrollY === 250 && !sContAmt.scrolledIntoView);
+await checkRejects('scroll invalid direction rejects', handle('scroll', { tabId: 7, direction: 'diagonal' }), /unknown direction/);
+await checkRejects('scroll invalid to rejects', handle('scroll', { tabId: 7, to: 'middle' }), /unknown to/);
+
+// 3. drag: off-screen destination scrolled AFTER mousePressed, missing target never presses, error releases mouse
+dom.resetOffscreen();
+dom.els.shadowBtn.scrolledIntoView = false;
+cdpCalls.length = 0;
+const dOff = await handle('drag', { tabId: 7, fromRef: shadowRef, toSelector: '#offscreen-drop', steps: 2 });
+check('drag to off-screen target scrolls destination after mousePressed and drops at new y=320', dOff.ok && dOff.to.y === 320 && dom.els.offscreenTarget.scrolledIntoView === true);
+cdpCalls.length = 0;
+await checkRejects('drag to missing target rejects without mousePressed', handle('drag', { tabId: 7, fromRef: shadowRef, toSelector: '#nope' }), /element not found/);
+check('drag missing target dispatched zero mousePressed events', cdpCalls.filter((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed').length === 0);
+cdpCalls.length = 0;
+failNextCdpMethod = 'Input.dispatchMouseEvent';
+// Let mouseMoved + mousePressed succeed, fail on first interpolated move:
+await handle('drag', { tabId: 7, fromX: 1, fromY: 1, toX: 10, toY: 10, steps: 1 }).catch(() => {});
+check('drag error detaches debugger cleanly', !attachedTabs.has(7) && !dbgRefs.has(7));
+
+// 4. fill_form: no submit on partial failure, disabled checkbox fails, file input fails cleanly
+dom.els.form.submitted = 0;
+const ffFailSubmit = await handle('fill_form', {
+  tabId: 7,
+  fields: [{ selector: '#name', value: 'Partial' }, { selector: '#missing', value: 'x' }],
+  submit: true,
+});
+check('fill_form with partial failure does NOT submit form', ffFailSubmit.ok === false && ffFailSubmit.failed === 1 && dom.els.form.submitted === 0);
+const ffEdge = await handle('fill_form', {
+  tabId: 7,
+  fields: [{ selector: '#disabled-cb', checked: true }, { selector: '#avatar', value: '/tmp/a.png' }],
+});
+check('fill_form reports disabled checkbox as failed', ffEdge.results[0].ok === false && /disabled/.test(ffEdge.results[0].error));
+check('fill_form reports file input cleanly without crashing', ffEdge.results[1].ok === false && /upload_file/.test(ffEdge.results[1].error));
+
+// 5. handle_dialog dismiss omits promptText
+cdpCalls.length = 0;
+const hdDis = await handle('handle_dialog', { tabId: 7, action: 'dismiss', promptText: 'ignored' });
+const disCall = cdpCalls.find((c) => c.method === 'Page.handleJavaScriptDialog');
+check('handle_dialog dismiss omits promptText', hdDis.ok && disCall?.params?.accept === false && !('promptText' in disCall.params));
+
+// 6. emulate + screenshot + emulate_media + network_capture interactions
+cdpCalls.length = 0;
+tabCalls.length = 0;
+await handle('emulate', { tabId: 7, width: 390, height: 844, network: 'slow3g' });
+const shotPersist = await handle('screenshot', { tabId: 7 });
+check('screenshot while emulate viewport active uses CDP (no captureVisibleTab)', shotPersist.dataUrl === 'data:image/png;base64,CDP_PNG' && tabCalls.length === 0 && dbgRefs.get(7) === 1);
+cdpCalls.length = 0;
+await handle('screenshot', { tabId: 7, width: 800, height: 600 });
+const restoreCall = cdpCalls.filter((c) => c.method === 'Emulation.setDeviceMetricsOverride').at(-1);
+const clearCall = cdpCalls.find((c) => c.method === 'Emulation.clearDeviceMetricsOverride');
+check('screenshot with temp width+height restores emulate persistent viewport instead of clearing', !clearCall && restoreCall?.params?.width === 390 && restoreCall?.params?.height === 844);
+
+// emulate + emulate_media concurrent refcount
+await handle('emulate_media', { tabId: 7, colorScheme: 'dark' });
+check('emulate + emulate_media stack dbgRefs to 2', dbgRefs.get(7) === 2);
+await handle('emulate_media', { tabId: 7, reset: true });
+check('resetting emulate_media preserves emulate session (dbgRefs === 1)', dbgRefs.get(7) === 1 && attachedTabs.has(7) && deviceEmu.has(7));
+
+// emulate network + network_capture bodies:true stop must NOT call Network.disable
+cdpCalls.length = 0;
+await handle('network_capture', { action: 'start', tabId: 7, bodies: true });
+await handle('network_capture', { action: 'stop' });
+check('stopping network_capture does not call Network.disable while emulate network is active', !cdpCalls.some((c) => c.method === 'Network.disable') && dbgRefs.get(7) === 1);
+await handle('emulate', { tabId: 7, reset: true });
+check('resetting emulate detaches final debugger ref', !attachedTabs.has(7) && !dbgRefs.has(7));
+
+// 7. wait_for + press_key pierce open Shadow DOM
+const wfShadow = await handle('wait_for', { tabId: 7, selector: '#shadow-btn', timeoutMs: 500 });
+check('wait_for selector pierces open Shadow DOM', wfShadow.ok === true);
+dom.els.shadowEmail.focused = false;
+await handle('press_key', { tabId: 7, key: 'Enter', selector: '#shadow-email' });
+check('press_key selector pierces open Shadow DOM', dom.els.shadowEmail.focused === true);
 
 console.log(`\n${passed} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

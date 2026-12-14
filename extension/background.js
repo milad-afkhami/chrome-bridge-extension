@@ -208,7 +208,8 @@ const MOUSE_BUTTON_BITS = { left: 1, right: 2, middle: 4 };
 
 // Resolve the viewport center (x, y) of an element by ref or CSS selector (piercing open Shadow DOM)
 // using an already-attached CDP debugger session.
-async function resolveCdpElementCenter(tabId, ref, selector, label) {
+// mode: 'ifNeeded' (scroll only if outside viewport), 'always', or 'none' (measure without scrolling).
+async function resolveCdpElementCenter(tabId, ref, selector, label, mode = 'ifNeeded') {
   const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
   if (!sel) throw new Error(label + ': need ref, selector, or x+y coordinates');
   const r = await dbg({ tabId }, 'Runtime.evaluate', {
@@ -221,16 +222,21 @@ async function resolveCdpElementCenter(tabId, ref, selector, label) {
       ' };' +
       ' const el = findDeep(' + JSON.stringify(sel) + ');' +
       ' if (!el) return null;' +
-      ' el.scrollIntoView({ block: "center", inline: "center" });' +
-      ' const b = el.getBoundingClientRect();' +
-      ' return { x: b.left + b.width / 2, y: b.top + b.height / 2, width: b.width, height: b.height };' +
+      ' const inView = (r) => r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;' +
+      ' let b = el.getBoundingClientRect();' +
+      ' const mode = ' + JSON.stringify(mode) + ';' +
+      ' if (mode === "always" || (mode === "ifNeeded" && !inView(b))) {' +
+      '   el.scrollIntoView({ block: "center", inline: "center" });' +
+      '   b = el.getBoundingClientRect();' +
+      ' }' +
+      ' return { x: b.left + b.width / 2, y: b.top + b.height / 2, width: b.width, height: b.height, inViewport: inView(b) };' +
       '})()',
     returnByValue: true,
   });
   const box = r && r.result && r.result.value;
   if (!box) throw new Error(label + ': element not found: ' + sel);
   if (box.width < 1 || box.height < 1) throw new Error(label + ': element has zero size: ' + sel);
-  return { x: Math.round(box.x), y: Math.round(box.y), sel };
+  return { x: Math.round(box.x), y: Math.round(box.y), inViewport: !!box.inViewport, sel };
 }
 
 // If the user cancels the debugger banner (or the tab closes), forget that tab's state.
@@ -430,15 +436,27 @@ async function handle(action, p) {
           const accName = (el) => {
             const al = el.getAttribute('aria-label');
             if (al && al.trim()) return al.trim();
+            const scope = (el.getRootNode && el.getRootNode()) || document;
             const lb = el.getAttribute('aria-labelledby');
             if (lb) {
-              const txt = lb.split(/\s+/).map((id) => { const n = document.getElementById(id); return n ? n.innerText : ''; }).join(' ').trim();
+              const txt = lb.split(/\s+/).map((id) => {
+                const n = (scope.getElementById && scope.getElementById(id)) || document.getElementById(id);
+                return n ? n.innerText : '';
+              }).join(' ').trim();
               if (txt) return txt;
             }
-            if (el.id) { try { const lab = document.querySelector('label[for="' + CSS.escape(el.id) + '"]'); if (lab && lab.innerText.trim()) return lab.innerText.trim(); } catch {} }
+            if (el.id) {
+              try {
+                const labSel = 'label[for="' + CSS.escape(el.id) + '"]';
+                const lab = (scope.querySelector && scope.querySelector(labSel)) || document.querySelector(labSel);
+                if (lab && lab.innerText.trim()) return lab.innerText.trim();
+              } catch {}
+            }
             const wrap = el.closest && el.closest('label');
             if (wrap && wrap.innerText.trim()) return wrap.innerText.trim();
-            for (const a of ['placeholder', 'title', 'alt', 'value']) { const v = el.getAttribute(a); if (v && v.trim()) return v.trim(); }
+            const isPassword = el.tagName === 'INPUT' && (el.getAttribute('type') || el.type || '').toLowerCase() === 'password';
+            const nameAttrs = isPassword ? ['placeholder', 'title', 'alt'] : ['placeholder', 'title', 'alt', 'value'];
+            for (const a of nameAttrs) { const v = el.getAttribute(a); if (v && v.trim()) return v.trim(); }
             return (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120);
           };
           const interactive = (el) => {
@@ -449,9 +467,15 @@ async function handle(action, p) {
             if (el.getAttribute('contenteditable') === 'true') return true;
             return false;
           };
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
           const lines = [];
-          const root = rootSel ? document.querySelector(rootSel) : document.body;
+          const root = rootSel ? findDeep(rootSel) : document.body;
           if (!root) return null;
+          const NO_VAL_TYPES = new Set(['password', 'checkbox', 'radio', 'submit', 'button', 'reset', 'image']);
           const walk = (el, depth) => {
             const children = Array.from(el.children || []);
             for (const child of children) {
@@ -477,8 +501,8 @@ async function handle(action, p) {
                 if (exp) states.push('expanded=' + exp);
                 // Surface current non-password field values so agents don't need an extra exec call.
                 const tag = child.tagName;
-                if ((tag === 'INPUT' && (child.type || '').toLowerCase() !== 'password' && (child.type || '').toLowerCase() !== 'checkbox' && (child.type || '').toLowerCase() !== 'radio')
-                  || tag === 'TEXTAREA' || tag === 'SELECT') {
+                const inputType = tag === 'INPUT' ? (child.getAttribute('type') || child.type || 'text').toLowerCase() : '';
+                if ((tag === 'INPUT' && !NO_VAL_TYPES.has(inputType)) || tag === 'TEXTAREA' || tag === 'SELECT') {
                   const rawVal = tag === 'SELECT'
                     ? (child.options && child.selectedIndex >= 0 ? (child.options[child.selectedIndex].textContent || '').trim() : '')
                     : String(child.value ?? '');
@@ -654,8 +678,13 @@ async function handle(action, p) {
             world: 'MAIN',
             args: [p.selector || null, p.text || null, !!p.gone],
             func: (selector, text, gone) => {
+              const findDeep = (s, root = document) => {
+                const d = root.querySelector(s); if (d) return d;
+                for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+                return null;
+              };
               let found;
-              if (selector) found = !!document.querySelector(selector);
+              if (selector) found = !!findDeep(selector);
               else if (text) found = (document.body ? document.body.innerText : '').includes(text);
               else found = document.readyState === 'complete';
               return gone ? !found : found;
@@ -740,10 +769,11 @@ async function handle(action, p) {
 
     case 'screenshot': {
       const tabId = requireTab(p);
-      // CDP path: render off-screen at a controlled viewport and/or clip to one element.
-      // No focus change and no real-window resize (unlike captureVisibleTab below).
+      // CDP path: render off-screen at a controlled viewport, clip to one element, capture
+      // fullPage, or respect an active persistent `emulate` viewport (no focus flash).
       const emulate = p.width && p.height;
-      if (emulate || p.selector) {
+      const savedViewport = deviceEmu.get(tabId)?.viewport || null;
+      if (emulate || p.selector || p.fullPage || savedViewport) {
         await dbgAttach(tabId);
         try {
           if (emulate) {
@@ -758,7 +788,13 @@ async function handle(action, p) {
             // Measure the element (in the emulated layout, if any) to clip the capture.
             const r = await dbg({ tabId }, 'Runtime.evaluate', {
               expression:
-                '(() => { const el = document.querySelector(' + JSON.stringify(p.selector) + ');' +
+                '(() => {' +
+                ' const findDeep = (s, root = document) => {' +
+                '   const d = root.querySelector(s); if (d) return d;' +
+                '   for (const n of root.querySelectorAll("*")) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }' +
+                '   return null;' +
+                ' };' +
+                ' const el = findDeep(' + JSON.stringify(p.selector) + ');' +
                 ' if (!el) return null; el.scrollIntoView({ block: "center", inline: "center" });' +
                 ' const b = el.getBoundingClientRect();' +
                 ' return { x: b.left + window.scrollX, y: b.top + window.scrollY, width: b.width, height: b.height }; })()',
@@ -773,7 +809,13 @@ async function handle(action, p) {
           const { data } = await dbg({ tabId }, 'Page.captureScreenshot', shotParams);
           return { dataUrl: 'data:image/png;base64,' + data };
         } finally {
-          if (emulate) await dbg({ tabId }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+          if (emulate) {
+            if (savedViewport) {
+              await dbg({ tabId }, 'Emulation.setDeviceMetricsOverride', savedViewport).catch(() => {});
+            } else {
+              await dbg({ tabId }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+            }
+          }
           await dbgDetach(tabId);
         }
       }
@@ -808,7 +850,14 @@ async function handle(action, p) {
       try {
         if (p.selector) {
           const r = await dbg({ tabId }, 'Runtime.evaluate', {
-            expression: '(() => { const el = document.querySelector(' + JSON.stringify(p.selector) + '); if (!el) return false; el.focus(); return true; })()',
+            expression:
+              '(() => {' +
+              ' const findDeep = (s, root = document) => {' +
+              '   const d = root.querySelector(s); if (d) return d;' +
+              '   for (const n of root.querySelectorAll("*")) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }' +
+              '   return null;' +
+              ' };' +
+              ' const el = findDeep(' + JSON.stringify(p.selector) + '); if (!el) return false; el.focus(); return true; })()',
             returnByValue: true,
           });
           if (!(r && r.result && r.result.value)) throw new Error('press_key: element not found to focus: ' + p.selector);
@@ -862,6 +911,12 @@ async function handle(action, p) {
 
     case 'scroll': {
       const tabId = requireTab(p);
+      if (p.direction != null && !['up', 'down', 'left', 'right'].includes(p.direction)) {
+        throw new Error('scroll: unknown direction "' + p.direction + '" (use up|down|left|right)');
+      }
+      if (p.to != null && p.to !== 'top' && p.to !== 'bottom') {
+        throw new Error('scroll: unknown to "' + p.to + '" (use top|bottom)');
+      }
       if (p.amount != null && (!Number.isFinite(p.amount) || p.amount < 0)) {
         throw new Error('scroll: amount must be a non-negative finite number');
       }
@@ -882,7 +937,7 @@ async function handle(action, p) {
             return null;
           };
           const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
-          const hasOffset = direction != null || to != null || x != null || y != null;
+          const hasOffset = direction != null || amount != null || to != null || x != null || y != null;
           const winMetrics = () => {
             const se = document.scrollingElement || document.documentElement;
             const maxX = Math.max(0, (se ? se.scrollWidth : 0) - window.innerWidth);
@@ -967,24 +1022,45 @@ async function handle(action, p) {
         throw new Error('drag: steps must be an integer between 1 and 50');
       }
       await dbgAttach(tabId);
+      let pressed = false;
+      let lastX = 0;
+      let lastY = 0;
       try {
+        // Validate destination exists before scrolling or pressing the mouse.
+        if (!hasToCoords) {
+          await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'none');
+        }
         const from = hasFromCoords
           ? { x: p.fromX, y: p.fromY }
-          : await resolveCdpElementCenter(tabId, p.fromRef || null, p.fromSelector || null, 'drag (from)');
-        const to = hasToCoords
-          ? { x: p.toX, y: p.toY }
-          : await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)');
+          : await resolveCdpElementCenter(tabId, p.fromRef || null, p.fromSelector || null, 'drag (from)', 'ifNeeded');
+        // Measure destination without scrolling so we don't shift `from` out from under the pointer.
+        let to = hasToCoords
+          ? { x: p.toX, y: p.toY, inViewport: true }
+          : await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'none');
+        lastX = from.x;
+        lastY = from.y;
         await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, button: 'none', buttons: 0 });
         await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1 });
+        pressed = true;
+        // If destination is off-screen, scroll it into view after mousePressed so drop coordinates are accurate.
+        if (!hasToCoords && !to.inViewport) {
+          to = await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'ifNeeded');
+        }
         for (let i = 1; i <= steps; i++) {
           const ix = Math.round(from.x + ((to.x - from.x) * i) / steps);
           const iy = Math.round(from.y + ((to.y - from.y) * i) / steps);
+          lastX = ix;
+          lastY = iy;
           await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: ix, y: iy, button: 'left', buttons: 1 });
           if (i < steps) await new Promise((r) => setTimeout(r, 15));
         }
         await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', buttons: 0, clickCount: 1 });
+        pressed = false;
         return { ok: true, from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y }, steps };
       } finally {
+        if (pressed) {
+          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastX, y: lastY, button: 'left', buttons: 0, clickCount: 1 }).catch(() => {});
+        }
         await dbgDetach(tabId);
       }
     }
@@ -1027,11 +1103,23 @@ async function handle(action, p) {
               lastEl = el;
               continue;
             }
-            const type = tag === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+            const type = tag === 'INPUT' ? (el.getAttribute('type') || el.type || 'text').toLowerCase() : '';
+            if (tag === 'INPUT' && type === 'file') {
+              results.push({ ok: false, target: sel, error: 'use upload_file for file inputs' });
+              continue;
+            }
             if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
+              if (el.disabled) {
+                results.push({ ok: false, target: sel, kind: type, error: 'element is disabled' });
+                continue;
+              }
               const desired = f.checked != null ? !!f.checked : (f.value === 'true' || f.value === '1' || f.value === true);
               if (!!el.checked !== desired) {
                 el.click();
+              }
+              if (!!el.checked !== desired) {
+                results.push({ ok: false, target: sel, kind: type, checked: !!el.checked, error: 'could not set checked=' + desired });
+                continue;
               }
               results.push({ ok: true, target: sel, kind: type, checked: !!el.checked });
               lastEl = el;
@@ -1052,13 +1140,13 @@ async function handle(action, p) {
             results.push({ ok: true, target: sel, kind: 'text' });
             lastEl = el;
           }
-          if (submit && lastEl) {
+          const failed = results.filter((r) => !r.ok).length;
+          if (submit && failed === 0 && lastEl) {
             const form = lastEl.form || (lastEl.closest && lastEl.closest('form'));
             lastEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
             lastEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
             if (form) { if (form.requestSubmit) form.requestSubmit(); else form.submit(); }
           }
-          const failed = results.filter((r) => !r.ok).length;
           return { ok: failed === 0, count: results.length, failed, results };
         },
       });
@@ -1073,10 +1161,11 @@ async function handle(action, p) {
       await dbgAttach(tabId);
       try {
         await dbg({ tabId }, 'Page.enable', {});
-        const args = { accept: p.action === 'accept' };
-        if (p.promptText != null) args.promptText = String(p.promptText);
+        const accept = p.action === 'accept';
+        const args = { accept };
+        if (accept && p.promptText != null) args.promptText = String(p.promptText);
         await dbg({ tabId }, 'Page.handleJavaScriptDialog', args);
-        return { ok: true, action: p.action, ...(p.promptText != null ? { promptText: String(p.promptText) } : {}) };
+        return { ok: true, action: p.action, ...(accept && p.promptText != null ? { promptText: String(p.promptText) } : {}) };
       } finally {
         await dbgDetach(tabId);
       }
@@ -1108,11 +1197,21 @@ async function handle(action, p) {
       if (!hasViewport && !hasNetwork && !hasCpu && !hasGeo && !hasUa) {
         throw new Error('emulate: provide width+height, network, cpuThrottling, geolocation, userAgent, or reset:true');
       }
+      if (hasViewport && (!Number.isFinite(p.width) || !Number.isFinite(p.height) || p.width < 1 || p.height < 1)) {
+        throw new Error('emulate: width and height must be positive finite numbers');
+      }
       if (hasNetwork && !(p.network in NETWORK_PRESETS)) {
         throw new Error('emulate: unknown network preset "' + p.network + '" (use offline|slow3g|fast3g|4g|online)');
       }
       if (hasCpu && (!Number.isFinite(p.cpuThrottling) || p.cpuThrottling < 1)) {
         throw new Error('emulate: cpuThrottling must be a number >= 1');
+      }
+      if (hasGeo) {
+        const g = p.geolocation;
+        if (!g || typeof g !== 'object' || !Number.isFinite(g.latitude) || !Number.isFinite(g.longitude)
+          || g.latitude < -90 || g.latitude > 90 || g.longitude < -180 || g.longitude > 180) {
+          throw new Error('emulate: geolocation requires finite latitude (-90..90) and longitude (-180..180)');
+        }
       }
       const wasNew = !deviceEmu.has(tabId);
       if (wasNew) {
@@ -1130,7 +1229,7 @@ async function handle(action, p) {
             mobile: p.mobile ?? true,
           };
           await dbg({ tabId }, 'Emulation.setDeviceMetricsOverride', vp);
-          state.viewport = true;
+          state.viewport = vp;
           applied.viewport = vp;
         }
         if (hasNetwork) {
@@ -1237,7 +1336,9 @@ async function handle(action, p) {
         // Let any in-flight getResponseBody callbacks settle before we read them.
         await new Promise((r) => setTimeout(r, 200));
         dbgNet = null;
-        try { await dbg({ tabId: S.tabId }, 'Network.disable', {}); } catch {}
+        if (!(deviceEmu.get(S.tabId) && deviceEmu.get(S.tabId).network)) {
+          try { await dbg({ tabId: S.tabId }, 'Network.disable', {}); } catch {}
+        }
         await dbgDetach(S.tabId);
         const requests = S.order.map((id) => {
           const r = S.reqs.get(id);
