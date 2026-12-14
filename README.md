@@ -12,7 +12,7 @@ Two parts:
   relays tool calls to the extension over `ws://127.0.0.1:9223`. The server has no client- or
   application-specific concepts.
 
-## Tools (20)
+## Tools (25)
 
 **Every tab-targeting tool requires an explicit `tabId`** — get one from `list_tabs` (drive a tab
 that's already open) or `open_tab` (start fresh). The bridge **never** falls back to your focused tab,
@@ -25,16 +25,28 @@ so a session can't hijack the page you're working on. Only `list_tabs` and `open
   `markdown` (main/article content, clean). Optionally scoped to a selector. Works on every site
   incl. strict-CSP (no eval).
 - `snapshot {tabId, selector?, interactiveOnly?}` → an indented accessibility outline of interactive
-  elements with stable refs, e.g. `- button "Sign in" [ref=e7]`. The token-cheap way to understand a
-  page and act on it — feed the refs to `click`/`fill`/`hover`. No eval, so it works on strict-CSP sites.
+  elements with stable refs, e.g. `- button "Sign in" [ref=e7]`. Pierces open Shadow DOM and surfaces
+  current non-password field values. The token-cheap way to understand a page and act on it — feed the
+  refs to `click`/`fill`/`fill_form`/`hover`/`scroll`. No eval, so it works on strict-CSP sites.
 - `cookies {tabId|url}` → cookies incl. httpOnly (which `exec` can't see). Read-only.
 
-**Act** (all background, no focus change, no banner)
-- `click {ref?|selector?, tabId}` → click by snapshot ref (preferred) or CSS selector.
+**Act** (background, no focus change; zero-banner by default, brief CDP only where noted)
+- `click {ref?|selector?|x?, y?, button?, clickCount?, tabId}` → click by snapshot ref (preferred), CSS
+  selector, or viewport pixel coordinates `(x, y)` (for `<canvas>`, maps, SVGs, or screenshots). Default
+  left single-click on `ref`/`selector` is zero-banner and pierces open Shadow DOM; `x`+`y`,
+  `button:"right"|"middle"`, or `clickCount:2|3` dispatch trusted mouse events via CDP (brief banner).
+- `drag {fromRef?|fromSelector?|fromX?, fromY?, toRef?|toSelector?|toX?, toY?, steps?, tabId}` → drag
+  and drop with smooth interpolated mouse moves via CDP (sliders, Kanban/sortable lists, canvas). Brief
+  banner, then detaches.
 - `fill {ref?|selector?, value, submit?, tabId}` → set an input/textarea/contenteditable (native
   setter + input/change events for React/Vue); `submit:true` presses Enter / submits the form.
+- `fill_form {fields[], submit?, tabId}` → batch-fill multiple inputs, textareas, contenteditables,
+  `<select>` dropdowns, checkboxes, and radio buttons in a single zero-banner round-trip.
 - `select {ref?|selector?, value?|label?|index?, tabId}` → set a native `<select>` by option value,
   visible label, or index, firing input/change (what `fill` can't do). No banner.
+- `scroll {tabId, direction?, amount?, to?, x?, y?, ref?, selector?, intoView?}` → scroll the page or a
+  scrollable container (`direction:"down"|"up"|"left"|"right"`, `to:"top"|"bottom"`, exact `x`/`y`, or
+  `intoView:true`). Zero banner, works on strict-CSP sites, returns scroll bounds (`atTop`/`atBottom`).
 - `press_key {key, modifiers?, selector?, tabId}` → press a key (`Enter`, `Escape`, `Tab`,
   `Backspace`, `ArrowDown`, …, or a single char), optionally focusing `selector` first — the keyboard
   primitive `fill` lacks (close a modal, submit, Tab through focus). **Uses the debugger** → briefly
@@ -42,7 +54,12 @@ so a session can't hijack the page you're working on. Only `list_tabs` and `open
 - `hover {ref?|selector?, tabId}` → dispatch real pointer/mouse-over events. Opens JS-driven hover
   menus (React/Vue/jQuery `onmouseenter`/`onmouseover`); **pure-CSS `:hover` menus won't open** —
   synthetic events can't drive CSS `:hover` (that needs the debugger, which we avoid).
-- `navigate {url, tabId}` → background navigation of an existing tab (to start fresh, `open_tab` first).
+- `handle_dialog {action:"accept"|"dismiss", promptText?, tabId}` → accept or dismiss an active native
+  JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`) via CDP so modals don't wedge scripting. Brief
+  banner, then detaches.
+- `navigate {url?, action?, ignoreCache?, tabId}` → background navigation of an existing tab: default
+  `action:"url"` opens `url`, `"back"`/`"forward"` traverses tab history, `"reload"` reloads (with
+  optional `ignoreCache:true`). Zero banner. (To start fresh, `open_tab` first.)
 - `open_tab {url?, active?, newWindow?, incognito?}` → new tab, background by default. `incognito:true`
   = isolated cookie jar (logged out). Returns `{tabId, windowId}`.
 - `close_tab {tabId}`
@@ -63,6 +80,10 @@ so a session can't hijack the page you're working on. Only `list_tabs` and `open
   card/modal), composable with the viewport params. The CDP modes (any of `width`/`height`/`selector`)
   briefly show Chrome's "being debugged" banner while attached (same trade-off as `exec
   viaDebugger`/`upload_file`), then detach.
+- `emulate {tabId, width?, height?, deviceScaleFactor?, mobile?, network?, cpuThrottling?, geolocation?, userAgent?, reset?}` →
+  persistently emulate viewport size, network conditions (`offline`|`slow3g`|`fast3g`|`4g`|`online`),
+  CPU throttling, geolocation, and/or user-agent across subsequent `snapshot`/`click`/`scroll`/`screenshot`
+  calls. Holds a debugger session until `reset:true` clears all overrides and detaches.
 - `emulate_media {tabId, colorScheme?, reducedMotion?, media?, reset?}` → force a tab's CSS media state
   for theme/motion/print QA (`colorScheme:"dark"`, `reducedMotion:"reduce"`, `media:"print"`). The
   override **persists** across later `navigate`/`exec`/`screenshot` on that tab (it holds a debugger

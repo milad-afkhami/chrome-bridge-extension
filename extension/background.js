@@ -192,15 +192,53 @@ function onNetEvent(source, method, params) {
   }
 }
 chrome.debugger.onEvent.addListener(onNetEvent);
-// Held CDP overrides that persist while the debugger stays attached (emulate_media).
+// Held CDP overrides that persist while the debugger stays attached (emulate_media, emulate).
 // Tracked so we don't stack refcounts on repeat calls and can release on reset.
 const mediaEmu = new Set(); // tabIds with a held setEmulatedMedia override
+const deviceEmu = new Map(); // tabId -> { viewport, network, cpu, geolocation, userAgent }
+
+const NETWORK_PRESETS = {
+  offline: { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 },
+  slow3g: { offline: false, latency: 400, downloadThroughput: 50 * 1024, uploadThroughput: 50 * 1024 },
+  fast3g: { offline: false, latency: 150, downloadThroughput: 180 * 1024, uploadThroughput: 84 * 1024 },
+  '4g': { offline: false, latency: 40, downloadThroughput: 512 * 1024, uploadThroughput: 384 * 1024 },
+  online: { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 },
+};
+const MOUSE_BUTTON_BITS = { left: 1, right: 2, middle: 4 };
+
+// Resolve the viewport center (x, y) of an element by ref or CSS selector (piercing open Shadow DOM)
+// using an already-attached CDP debugger session.
+async function resolveCdpElementCenter(tabId, ref, selector, label) {
+  const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
+  if (!sel) throw new Error(label + ': need ref, selector, or x+y coordinates');
+  const r = await dbg({ tabId }, 'Runtime.evaluate', {
+    expression:
+      '(() => {' +
+      ' const findDeep = (s, root = document) => {' +
+      '   const d = root.querySelector(s); if (d) return d;' +
+      '   for (const n of root.querySelectorAll("*")) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }' +
+      '   return null;' +
+      ' };' +
+      ' const el = findDeep(' + JSON.stringify(sel) + ');' +
+      ' if (!el) return null;' +
+      ' el.scrollIntoView({ block: "center", inline: "center" });' +
+      ' const b = el.getBoundingClientRect();' +
+      ' return { x: b.left + b.width / 2, y: b.top + b.height / 2, width: b.width, height: b.height };' +
+      '})()',
+    returnByValue: true,
+  });
+  const box = r && r.result && r.result.value;
+  if (!box) throw new Error(label + ': element not found: ' + sel);
+  if (box.width < 1 || box.height < 1) throw new Error(label + ': element has zero size: ' + sel);
+  return { x: Math.round(box.x), y: Math.round(box.y), sel };
+}
 
 // If the user cancels the debugger banner (or the tab closes), forget that tab's state.
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId == null) return;
   dbgRefs.delete(source.tabId);
   mediaEmu.delete(source.tabId);
+  deviceEmu.delete(source.tabId);
   if (dbgNet && dbgNet.tabId === source.tabId) dbgNet = null;
 });
 
@@ -239,6 +277,21 @@ async function handle(action, p) {
 
     case 'navigate': {
       const tabId = requireTab(p);
+      const act = p.action || 'url';
+      if (act === 'back') {
+        await chrome.tabs.goBack(tabId);
+        return { ok: true, tabId, action: 'back' };
+      }
+      if (act === 'forward') {
+        await chrome.tabs.goForward(tabId);
+        return { ok: true, tabId, action: 'forward' };
+      }
+      if (act === 'reload') {
+        await chrome.tabs.reload(tabId, { bypassCache: !!p.ignoreCache });
+        return { ok: true, tabId, action: 'reload', ignoreCache: !!p.ignoreCache };
+      }
+      if (act !== 'url') throw new Error('navigate: unknown action "' + act + '" (use url|back|forward|reload)');
+      if (!p.url || typeof p.url !== 'string') throw new Error('navigate: url is required when action is "url"');
       // No { active: true } → tab updates in place without being focused/raised.
       await chrome.tabs.update(tabId, { url: p.url });
       return { ok: true, tabId, url: p.url };
@@ -400,7 +453,8 @@ async function handle(action, p) {
           const root = rootSel ? document.querySelector(rootSel) : document.body;
           if (!root) return null;
           const walk = (el, depth) => {
-            for (const child of Array.from(el.children)) {
+            const children = Array.from(el.children || []);
+            for (const child of children) {
               if (counter >= CAP) return;
               if (!visible(child)) continue;
               const act = interactive(child);
@@ -415,17 +469,31 @@ async function handle(action, p) {
                 const r = roleOf(child);
                 const name = accName(child);
                 const states = [];
-                if (child.disabled) states.push('disabled');
+                if (child.disabled || child.getAttribute('aria-disabled') === 'true') states.push('disabled');
                 if (child.checked) states.push('checked');
+                if (child.required || child.getAttribute('aria-required') === 'true') states.push('required');
+                if (child.getAttribute('aria-selected') === 'true') states.push('selected');
                 const exp = child.getAttribute('aria-expanded');
                 if (exp) states.push('expanded=' + exp);
+                // Surface current non-password field values so agents don't need an extra exec call.
+                const tag = child.tagName;
+                if ((tag === 'INPUT' && (child.type || '').toLowerCase() !== 'password' && (child.type || '').toLowerCase() !== 'checkbox' && (child.type || '').toLowerCase() !== 'radio')
+                  || tag === 'TEXTAREA' || tag === 'SELECT') {
+                  const rawVal = tag === 'SELECT'
+                    ? (child.options && child.selectedIndex >= 0 ? (child.options[child.selectedIndex].textContent || '').trim() : '')
+                    : String(child.value ?? '');
+                  if (rawVal) states.push('value="' + rawVal.replace(/\s+/g, ' ').slice(0, 80).replace(/"/g, "'") + '"');
+                }
                 const nameStr = name ? ' "' + name.replace(/"/g, "'") + '"' : '';
                 const stateStr = states.length ? ' [' + states.join(', ') + ']' : '';
                 lines.push('  '.repeat(depth) + '- ' + r + nameStr + ' [ref=' + ref + ']' + stateStr);
               }
-              if (!(act && SIMPLE.has(child.tagName))) walk(child, emit ? depth + 1 : depth);
+              const nextDepth = emit ? depth + 1 : depth;
+              if (child.shadowRoot) walk(child.shadowRoot, nextDepth);
+              if (!(act && SIMPLE.has(child.tagName))) walk(child, nextDepth);
             }
           };
+          if (root.shadowRoot) walk(root.shadowRoot, 0);
           walk(root, 0);
           const body = lines.join('\n');
           const note = counter >= CAP ? '\n… (truncated at ' + CAP + ' elements)' : '';
@@ -437,14 +505,54 @@ async function handle(action, p) {
 
     case 'click': {
       const tabId = requireTab(p);
+      const hasX = p.x != null;
+      const hasY = p.y != null;
+      if (hasX !== hasY) throw new Error('click: provide both x and y for coordinate clicks');
+      const hasCoords = hasX && hasY;
+      if (hasCoords && (!Number.isFinite(p.x) || !Number.isFinite(p.y))) {
+        throw new Error('click: x and y must be finite numbers');
+      }
+      const button = p.button || 'left';
+      if (!(button in MOUSE_BUTTON_BITS)) throw new Error('click: unknown button "' + button + '" (use left|right|middle)');
+      const clickCount = p.clickCount ?? 1;
+      if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3) {
+        throw new Error('click: clickCount must be 1, 2, or 3');
+      }
+      const useCdp = hasCoords || button !== 'left' || clickCount > 1;
+      if (useCdp) {
+        await dbgAttach(tabId);
+        try {
+          let x, y, targetLabel;
+          if (hasCoords) {
+            x = p.x; y = p.y; targetLabel = { x, y };
+          } else {
+            const c = await resolveCdpElementCenter(tabId, p.ref || null, p.selector || null, 'click');
+            x = c.x; y = c.y; targetLabel = c.sel;
+          }
+          const buttons = MOUSE_BUTTON_BITS[button];
+          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+          for (let i = 1; i <= clickCount; i++) {
+            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons, clickCount: i });
+            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: i });
+          }
+          return { ok: true, clicked: targetLabel, x, y, button, clickCount };
+        } finally {
+          await dbgDetach(tabId);
+        }
+      }
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'MAIN',
         args: [p.ref || null, p.selector || null],
         func: (ref, selector) => {
           const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
-          if (!sel) return { ok: false, error: 'need ref or selector' };
-          const el = document.querySelector(sel);
+          if (!sel) return { ok: false, error: 'need ref, selector, or x+y' };
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
+          const el = findDeep(sel);
           if (!el) return { ok: false, error: 'not found: ' + sel };
           el.scrollIntoView({ block: 'center', inline: 'center' });
           el.click();
@@ -463,7 +571,12 @@ async function handle(action, p) {
         func: (ref, selector, value, submit) => {
           const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
           if (!sel) return { ok: false, error: 'need ref or selector' };
-          const el = document.querySelector(sel);
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
+          const el = findDeep(sel);
           if (!el) return { ok: false, error: 'not found: ' + sel };
           el.focus();
           if (el.isContentEditable) {
@@ -498,7 +611,12 @@ async function handle(action, p) {
         func: (ref, selector) => {
           const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
           if (!sel) return { ok: false, error: 'need ref or selector' };
-          const el = document.querySelector(sel);
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
+          const el = findDeep(sel);
           if (!el) return { ok: false, error: 'not found: ' + sel };
           el.scrollIntoView({ block: 'center' });
           const r = el.getBoundingClientRect();
@@ -716,7 +834,12 @@ async function handle(action, p) {
         func: (ref, selector, value, label, index) => {
           const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
           if (!sel) return { ok: false, error: 'need ref or selector' };
-          const el = document.querySelector(sel);
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
+          const el = findDeep(sel);
           if (!el) return { ok: false, error: 'not found: ' + sel };
           if (el.tagName !== 'SELECT') return { ok: false, error: 'not a <select>: ' + sel };
           const opts = Array.from(el.options);
@@ -735,6 +858,320 @@ async function handle(action, p) {
       const r = res && res.result;
       if (r && r.ok === false) throw new Error('select: ' + r.error);
       return r;
+    }
+
+    case 'scroll': {
+      const tabId = requireTab(p);
+      if (p.amount != null && (!Number.isFinite(p.amount) || p.amount < 0)) {
+        throw new Error('scroll: amount must be a non-negative finite number');
+      }
+      if (p.x != null && !Number.isFinite(p.x)) throw new Error('scroll: x must be a finite number');
+      if (p.y != null && !Number.isFinite(p.y)) throw new Error('scroll: y must be a finite number');
+      if (p.intoView && !p.ref && !p.selector) throw new Error('scroll: intoView requires ref or selector');
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        args: [
+          p.ref || null, p.selector || null, p.direction || null,
+          p.amount ?? null, p.to || null, p.x ?? null, p.y ?? null, !!p.intoView,
+        ],
+        func: (ref, selector, direction, amount, to, x, y, intoView) => {
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
+          const sel = ref ? '[data-cb-ref="' + ref + '"]' : selector;
+          const hasOffset = direction != null || to != null || x != null || y != null;
+          const winMetrics = () => {
+            const se = document.scrollingElement || document.documentElement;
+            const maxX = Math.max(0, (se ? se.scrollWidth : 0) - window.innerWidth);
+            const maxY = Math.max(0, (se ? se.scrollHeight : 0) - window.innerHeight);
+            const sx = Math.round(window.scrollX);
+            const sy = Math.round(window.scrollY);
+            return {
+              ok: true, scrollX: sx, scrollY: sy, maxScrollX: Math.round(maxX), maxScrollY: Math.round(maxY),
+              viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+              atTop: sy <= 0, atBottom: sy >= Math.round(maxY) - 1,
+            };
+          };
+          if (sel) {
+            const el = findDeep(sel);
+            if (!el) return { ok: false, error: 'element not found: ' + sel };
+            if (intoView || !hasOffset) {
+              el.scrollIntoView({ block: 'center', inline: 'center' });
+              const b = el.getBoundingClientRect();
+              return { ...winMetrics(), target: sel, scrolledIntoView: true, rect: { x: Math.round(b.left), y: Math.round(b.top), width: Math.round(b.width), height: Math.round(b.height) } };
+            }
+            const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+            const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+            if (to === 'top') el.scrollTop = 0;
+            else if (to === 'bottom') el.scrollTop = maxY;
+            else if (x != null || y != null) { if (x != null) el.scrollLeft = x; if (y != null) el.scrollTop = y; }
+            else {
+              const stepY = amount != null ? amount : Math.max(100, Math.round(el.clientHeight * 0.8));
+              const stepX = amount != null ? amount : Math.max(100, Math.round(el.clientWidth * 0.8));
+              if (direction === 'up') el.scrollTop -= stepY;
+              else if (direction === 'left') el.scrollLeft -= stepX;
+              else if (direction === 'right') el.scrollLeft += stepX;
+              else el.scrollTop += stepY;
+            }
+            const sx = Math.round(el.scrollLeft);
+            const sy = Math.round(el.scrollTop);
+            return {
+              ok: true, target: sel, scrollX: sx, scrollY: sy, maxScrollX: Math.round(maxX), maxScrollY: Math.round(maxY),
+              viewportWidth: el.clientWidth, viewportHeight: el.clientHeight,
+              atTop: sy <= 0, atBottom: sy >= Math.round(maxY) - 1,
+            };
+          }
+          const se = document.scrollingElement || document.documentElement;
+          const maxY = Math.max(0, (se ? se.scrollHeight : 0) - window.innerHeight);
+          if (to === 'top') window.scrollTo(window.scrollX, 0);
+          else if (to === 'bottom') window.scrollTo(window.scrollX, maxY);
+          else if (x != null || y != null) window.scrollTo(x ?? window.scrollX, y ?? window.scrollY);
+          else {
+            const dir = direction || 'down';
+            const stepY = amount != null ? amount : Math.max(100, Math.round(window.innerHeight * 0.8));
+            const stepX = amount != null ? amount : Math.max(100, Math.round(window.innerWidth * 0.8));
+            if (dir === 'up') window.scrollBy(0, -stepY);
+            else if (dir === 'left') window.scrollBy(-stepX, 0);
+            else if (dir === 'right') window.scrollBy(stepX, 0);
+            else window.scrollBy(0, stepY);
+          }
+          return winMetrics();
+        },
+      });
+      const r = res && res.result;
+      if (r && r.ok === false) throw new Error('scroll: ' + r.error);
+      return r;
+    }
+
+    case 'drag': {
+      const tabId = requireTab(p);
+      const hasFromCoords = p.fromX != null || p.fromY != null;
+      const hasToCoords = p.toX != null || p.toY != null;
+      if (hasFromCoords && (p.fromX == null || p.fromY == null || !Number.isFinite(p.fromX) || !Number.isFinite(p.fromY))) {
+        throw new Error('drag: provide both finite fromX and fromY');
+      }
+      if (hasToCoords && (p.toX == null || p.toY == null || !Number.isFinite(p.toX) || !Number.isFinite(p.toY))) {
+        throw new Error('drag: provide both finite toX and toY');
+      }
+      if (!hasFromCoords && !p.fromRef && !p.fromSelector) {
+        throw new Error('drag: provide fromRef, fromSelector, or fromX+fromY');
+      }
+      if (!hasToCoords && !p.toRef && !p.toSelector) {
+        throw new Error('drag: provide toRef, toSelector, or toX+toY');
+      }
+      const steps = p.steps ?? 10;
+      if (!Number.isInteger(steps) || steps < 1 || steps > 50) {
+        throw new Error('drag: steps must be an integer between 1 and 50');
+      }
+      await dbgAttach(tabId);
+      try {
+        const from = hasFromCoords
+          ? { x: p.fromX, y: p.fromY }
+          : await resolveCdpElementCenter(tabId, p.fromRef || null, p.fromSelector || null, 'drag (from)');
+        const to = hasToCoords
+          ? { x: p.toX, y: p.toY }
+          : await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)');
+        await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, button: 'none', buttons: 0 });
+        await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1 });
+        for (let i = 1; i <= steps; i++) {
+          const ix = Math.round(from.x + ((to.x - from.x) * i) / steps);
+          const iy = Math.round(from.y + ((to.y - from.y) * i) / steps);
+          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: ix, y: iy, button: 'left', buttons: 1 });
+          if (i < steps) await new Promise((r) => setTimeout(r, 15));
+        }
+        await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', buttons: 0, clickCount: 1 });
+        return { ok: true, from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y }, steps };
+      } finally {
+        await dbgDetach(tabId);
+      }
+    }
+
+    case 'fill_form': {
+      const tabId = requireTab(p);
+      if (!Array.isArray(p.fields) || p.fields.length === 0) {
+        throw new Error('fill_form: fields must be a non-empty array');
+      }
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        args: [p.fields, !!p.submit],
+        func: (fields, submit) => {
+          const findDeep = (s, root = document) => {
+            const d = root.querySelector(s); if (d) return d;
+            for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }
+            return null;
+          };
+          const results = [];
+          let lastEl = null;
+          for (const f of fields) {
+            const sel = f && f.ref ? '[data-cb-ref="' + f.ref + '"]' : (f && f.selector);
+            if (!sel) { results.push({ ok: false, error: 'need ref or selector' }); continue; }
+            const el = findDeep(sel);
+            if (!el) { results.push({ ok: false, target: sel, error: 'not found' }); continue; }
+            const tag = el.tagName;
+            if (tag === 'SELECT') {
+              const opts = Array.from(el.options);
+              let match = null;
+              if (f.index != null) match = opts[f.index] || null;
+              else if (f.value != null) match = opts.find((o) => o.value === String(f.value)) || null;
+              else if (f.label != null) match = opts.find((o) => (o.textContent || '').trim() === String(f.label).trim()) || null;
+              else { results.push({ ok: false, target: sel, error: 'select requires value, label, or index' }); continue; }
+              if (!match) { results.push({ ok: false, target: sel, error: 'no matching option' }); continue; }
+              el.value = match.value;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              results.push({ ok: true, target: sel, kind: 'select', value: match.value });
+              lastEl = el;
+              continue;
+            }
+            const type = tag === 'INPUT' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+            if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
+              const desired = f.checked != null ? !!f.checked : (f.value === 'true' || f.value === '1' || f.value === true);
+              if (!!el.checked !== desired) {
+                el.click();
+              }
+              results.push({ ok: true, target: sel, kind: type, checked: !!el.checked });
+              lastEl = el;
+              continue;
+            }
+            const val = String(f.value ?? '');
+            el.focus();
+            if (el.isContentEditable) {
+              el.textContent = val;
+            } else {
+              const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (desc && desc.set && (tag === 'INPUT' || tag === 'TEXTAREA')) desc.set.call(el, val);
+              else el.value = val;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            results.push({ ok: true, target: sel, kind: 'text' });
+            lastEl = el;
+          }
+          if (submit && lastEl) {
+            const form = lastEl.form || (lastEl.closest && lastEl.closest('form'));
+            lastEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+            lastEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+            if (form) { if (form.requestSubmit) form.requestSubmit(); else form.submit(); }
+          }
+          const failed = results.filter((r) => !r.ok).length;
+          return { ok: failed === 0, count: results.length, failed, results };
+        },
+      });
+      return res?.result;
+    }
+
+    case 'handle_dialog': {
+      const tabId = requireTab(p);
+      if (p.action !== 'accept' && p.action !== 'dismiss') {
+        throw new Error('handle_dialog: action must be "accept" or "dismiss"');
+      }
+      await dbgAttach(tabId);
+      try {
+        await dbg({ tabId }, 'Page.enable', {});
+        const args = { accept: p.action === 'accept' };
+        if (p.promptText != null) args.promptText = String(p.promptText);
+        await dbg({ tabId }, 'Page.handleJavaScriptDialog', args);
+        return { ok: true, action: p.action, ...(p.promptText != null ? { promptText: String(p.promptText) } : {}) };
+      } finally {
+        await dbgDetach(tabId);
+      }
+    }
+
+    case 'emulate': {
+      const tabId = requireTab(p);
+      if (p.reset) {
+        const state = deviceEmu.get(tabId);
+        if (state) {
+          if (state.viewport) await dbg({ tabId }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+          if (state.network) await dbg({ tabId }, 'Network.emulateNetworkConditions', NETWORK_PRESETS.online).catch(() => {});
+          if (state.cpu) await dbg({ tabId }, 'Emulation.setCPUThrottlingRate', { rate: 1 }).catch(() => {});
+          if (state.geolocation) await dbg({ tabId }, 'Emulation.clearGeolocationOverride').catch(() => {});
+          if (state.userAgent) await dbg({ tabId }, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
+          deviceEmu.delete(tabId);
+          await dbgDetach(tabId);
+        }
+        return { ok: true, reset: true };
+      }
+      const hasW = p.width != null;
+      const hasH = p.height != null;
+      if (hasW !== hasH) throw new Error('emulate: provide both width and height');
+      const hasViewport = hasW && hasH;
+      const hasNetwork = p.network != null;
+      const hasCpu = p.cpuThrottling != null;
+      const hasGeo = p.geolocation != null;
+      const hasUa = p.userAgent != null;
+      if (!hasViewport && !hasNetwork && !hasCpu && !hasGeo && !hasUa) {
+        throw new Error('emulate: provide width+height, network, cpuThrottling, geolocation, userAgent, or reset:true');
+      }
+      if (hasNetwork && !(p.network in NETWORK_PRESETS)) {
+        throw new Error('emulate: unknown network preset "' + p.network + '" (use offline|slow3g|fast3g|4g|online)');
+      }
+      if (hasCpu && (!Number.isFinite(p.cpuThrottling) || p.cpuThrottling < 1)) {
+        throw new Error('emulate: cpuThrottling must be a number >= 1');
+      }
+      const wasNew = !deviceEmu.has(tabId);
+      if (wasNew) {
+        await dbgAttach(tabId);
+        deviceEmu.set(tabId, {});
+      }
+      const state = deviceEmu.get(tabId);
+      const applied = {};
+      try {
+        if (hasViewport) {
+          const vp = {
+            width: p.width,
+            height: p.height,
+            deviceScaleFactor: p.deviceScaleFactor ?? 2,
+            mobile: p.mobile ?? true,
+          };
+          await dbg({ tabId }, 'Emulation.setDeviceMetricsOverride', vp);
+          state.viewport = true;
+          applied.viewport = vp;
+        }
+        if (hasNetwork) {
+          await dbg({ tabId }, 'Network.enable', {});
+          await dbg({ tabId }, 'Network.emulateNetworkConditions', NETWORK_PRESETS[p.network]);
+          state.network = true;
+          applied.network = p.network;
+        }
+        if (hasCpu) {
+          await dbg({ tabId }, 'Emulation.setCPUThrottlingRate', { rate: p.cpuThrottling });
+          state.cpu = true;
+          applied.cpuThrottling = p.cpuThrottling;
+        }
+        if (hasGeo) {
+          const geo = {
+            latitude: p.geolocation.latitude,
+            longitude: p.geolocation.longitude,
+            accuracy: p.geolocation.accuracy ?? 50,
+          };
+          await dbg({ tabId }, 'Emulation.setGeolocationOverride', geo);
+          state.geolocation = true;
+          applied.geolocation = geo;
+        }
+        if (hasUa) {
+          await dbg({ tabId }, 'Emulation.setUserAgentOverride', { userAgent: String(p.userAgent) });
+          state.userAgent = true;
+          applied.userAgent = String(p.userAgent);
+        }
+      } catch (e) {
+        if (wasNew && deviceEmu.has(tabId)) {
+          if (state.viewport) await dbg({ tabId }, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+          if (state.network) await dbg({ tabId }, 'Network.emulateNetworkConditions', NETWORK_PRESETS.online).catch(() => {});
+          if (state.cpu) await dbg({ tabId }, 'Emulation.setCPUThrottlingRate', { rate: 1 }).catch(() => {});
+          if (state.geolocation) await dbg({ tabId }, 'Emulation.clearGeolocationOverride').catch(() => {});
+          if (state.userAgent) await dbg({ tabId }, 'Emulation.setUserAgentOverride', { userAgent: '' }).catch(() => {});
+          deviceEmu.delete(tabId);
+          await dbgDetach(tabId).catch(() => {});
+        }
+        throw e;
+      }
+      return { ok: true, applied };
     }
 
     case 'emulate_media': {
