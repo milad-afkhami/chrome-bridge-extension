@@ -4,7 +4,9 @@
   "type": "module",
   "scripts": {
     "prepare": "husky",
-    "test": "node server/test/integration.mjs && node server/test/lifecycle.mjs && node extension/test/handlers.mjs"
+    "test": "node server/test/integration.mjs && node server/test/lifecycle.mjs && node extension/test/handlers.mjs",
+    "test:e2e": "node server/test/e2e.mjs",
+    "test:all": "npm test && npm run test:e2e"
   },
   "devDependencies": {
     "husky": "^9.1.7"

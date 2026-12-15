@@ -1,1 +1,1 @@
-node server/test/integration.mjs
+npm run test:all

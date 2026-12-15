@@ -172,11 +172,14 @@ const dom = createDomFixture();
 const tabCalls = [];
 const cdpCalls = [];
 const attachedTabs = new Set();
+const pageEnabledTabs = new Set();
 let onDetachListener = null;
 const onEventListeners = [];
 let failNextCdpMethod = null;
 let mockTabActive = true;
 const mockPrevActiveTabId = 99;
+let currentActiveTabId = 7;
+let droppedHiddenInputEvents = 0;
 
 const chromeMock = {
   runtime: {
@@ -194,10 +197,13 @@ const chromeMock = {
     onErrorOccurred: { addListener() {} },
   },
   tabs: {
-    query: async () => [{ id: mockTabActive ? 7 : mockPrevActiveTabId, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }],
-    get: async (tabId) => ({ id: tabId, url: 'https://example.test/', title: 'Example', active: mockTabActive, windowId: 1 }),
+    query: async () => [{ id: currentActiveTabId, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }],
+    get: async (tabId) => ({ id: tabId, url: 'https://example.test/', title: 'Example', active: tabId === currentActiveTabId, windowId: 1 }),
     captureVisibleTab: async () => { tabCalls.push({ fn: 'captureVisibleTab' }); return 'data:image/png;base64,VIS'; },
-    update: async (tabId, opts) => { tabCalls.push({ fn: 'update', tabId, opts }); },
+    update: async (tabId, opts) => {
+      tabCalls.push({ fn: 'update', tabId, opts });
+      if (opts && opts.active === true) currentActiveTabId = tabId;
+    },
     goBack: async (tabId) => { tabCalls.push({ fn: 'goBack', tabId }); },
     goForward: async (tabId) => { tabCalls.push({ fn: 'goForward', tabId }); },
     reload: async (tabId, opts) => { tabCalls.push({ fn: 'reload', tabId, opts }); },
@@ -230,6 +236,7 @@ const chromeMock = {
     },
     detach: async ({ tabId }) => {
       attachedTabs.delete(tabId);
+      pageEnabledTabs.delete(tabId);
       cdpCalls.push({ method: '__detach', tabId });
     },
     sendCommand: ({ tabId }, method, params, cb) => {
@@ -240,6 +247,17 @@ const chromeMock = {
         cb(undefined);
         chromeMock.runtime.lastError = null;
         return;
+      }
+      // Enforce real Chromium CDP contracts so mocks cannot mask real-browser bugs:
+      if (method === 'Page.enable') pageEnabledTabs.add(tabId);
+      if (method === 'Page.handleJavaScriptDialog' && !pageEnabledTabs.has(tabId)) {
+        chromeMock.runtime.lastError = { message: 'No dialog is showing' };
+        cb(undefined);
+        chromeMock.runtime.lastError = null;
+        return;
+      }
+      if ((method === 'Input.dispatchMouseEvent' || method === 'Input.dispatchKeyEvent') && tabId !== currentActiveTabId) {
+        droppedHiddenInputEvents++;
       }
       if (method === 'Runtime.evaluate') {
         const val = vm.runInNewContext(params.expression, { document: dom.document, window: dom.window });
@@ -490,6 +508,7 @@ check('press_key selector pierces open Shadow DOM', dom.els.shadowEmail.focused 
 
 // 8. Background tab activation + focus restore for CDP input tools (click/drag/press_key)
 mockTabActive = false;
+currentActiveTabId = mockPrevActiveTabId;
 tabCalls.length = 0;
 await handle('click', { tabId: 7, x: 50, y: 50, button: 'right' });
 check('CDP click on background tab briefly activates and restores previous active tab',
@@ -509,7 +528,9 @@ tabCalls.length = 0;
 failNextCdpMethod = 'Input.dispatchKeyEvent';
 await checkRejects('press_key error still restores previous active tab', handle('press_key', { tabId: 7, key: 'Escape' }), /simulated CDP failure/);
 check('previous active tab restored after CDP error', tabCalls.length === 2 && tabCalls[1].tabId === mockPrevActiveTabId);
+check('zero CDP input events were dispatched to a hidden tab', droppedHiddenInputEvents === 0);
 mockTabActive = true;
+currentActiveTabId = 7;
 
 console.log(`\n${passed} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);
