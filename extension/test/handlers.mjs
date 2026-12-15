@@ -212,7 +212,7 @@ const chromeMock = {
     executeScript: async ({ func, args }) => {
       // Execute the injected function in a sandbox with our DOM fixture globals.
       const src = `(${func.toString()})(...__args)`;
-      const res = vm.runInNewContext(src, {
+      const res = await vm.runInNewContext(src, {
         __args: args || [],
         document: dom.document,
         window: dom.window,
@@ -531,6 +531,10 @@ check('previous active tab restored after CDP error', tabCalls.length === 2 && t
 check('zero CDP input events were dispatched to a hidden tab', droppedHiddenInputEvents === 0);
 mockTabActive = true;
 currentActiveTabId = 7;
+
+// 9. exec error propagation (MV3 executeScript swallows thrown errors unless caught)
+await checkRejects('exec surfaces thrown JS error', handle('exec', { tabId: 7, code: 'throw new Error("boom-unit");' }), /boom-unit/);
+check('exec returns computed value cleanly', (await handle('exec', { tabId: 7, code: 'return 21 * 2;' })) === 42);
 
 console.log(`\n${passed} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

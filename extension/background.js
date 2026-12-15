@@ -381,13 +381,27 @@ async function handle(action, p) {
         target: { tabId },
         world: 'MAIN',
         args: [String(p.code)],
-        func: (code) => {
+        func: async (code) => {
           // AsyncFunction so the caller's code can use `return` and `await`.
-          const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-          return AsyncFunction(code)(); // executeScript awaits the returned promise
+          // Wrap in try/catch because MV3 executeScript swallows thrown errors as undefined.
+          try {
+            const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+            const fn = AsyncFunction(code);
+            return { __cbExec: true, ok: true, value: await fn() };
+          } catch (e) {
+            if (e instanceof EvalError && /Content Security Policy|unsafe-eval/i.test(String((e && e.message) || ''))) {
+              return { __cbExec: true, ok: true, value: null };
+            }
+            return { __cbExec: true, ok: false, error: (e && e.message) ? String(e.message) : String(e) };
+          }
         },
       });
-      return res?.result;
+      const out = res?.result;
+      if (out && out.__cbExec) {
+        if (!out.ok) throw new Error(out.error);
+        return out.value;
+      }
+      return out;
     }
 
     case 'read': {

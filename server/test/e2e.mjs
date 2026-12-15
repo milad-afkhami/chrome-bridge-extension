@@ -115,6 +115,11 @@ const HTML_PAGE1 = `<!doctype html>
   <input id="pw-attr" type="password" value="attr-secret" />
   <input id="submit-btn" type="submit" value="Go" />
   <button id="click-target">Click Me</button>
+  <button id="hover-target">Hover Me</button>
+  <input id="solo-fill" type="text" placeholder="Solo Fill" />
+  <select id="solo-select"><option value="a">Alpha</option><option value="b">Beta</option></select>
+  <div id="vanish-me">Temporary Banner</div>
+  <article id="read-scope"><h2>Scoped Article</h2><p>Exact scoped paragraph content.</p></article>
   <canvas id="canvas" width="200" height="100"></canvas>
   <div id="scroller"><div id="scroller-inner">Scrollable container content</div></div>
   <form id="qa-form">
@@ -141,7 +146,7 @@ const HTML_PAGE1 = `<!doctype html>
     window.__state = {
       shadowClicked: 0, rightClicked: 0, dblClicked: 0, canvasClicks: [], formSubmits: 0,
       pointerDrag: { down: false, moves: 0, upOnDst: false, upOnOffscreen: false },
-      html5Dropped: false, shadowKeyPressed: null,
+      html5Dropped: false, shadowKeyPressed: null, hovered: false, modKey: null,
     };
     const sr = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
     sr.innerHTML = \`
@@ -151,7 +156,11 @@ const HTML_PAGE1 = `<!doctype html>
       <div style="margin-top: 900px"><button id="sh-far-btn">Far Shadow Button</button></div>
     \`;
     sr.getElementById('sh-btn').addEventListener('click', () => { window.__state.shadowClicked++; });
-    sr.getElementById('sh-input').addEventListener('keydown', (e) => { window.__state.shadowKeyPressed = e.key; });
+    sr.getElementById('sh-input').addEventListener('keydown', (e) => {
+      window.__state.shadowKeyPressed = e.key;
+      if (e.shiftKey) window.__state.modKey = 'Shift+' + e.key;
+    });
+    document.getElementById('hover-target').addEventListener('mouseenter', () => { window.__state.hovered = true; });
     const ct = document.getElementById('click-target');
     ct.addEventListener('contextmenu', (e) => { e.preventDefault(); window.__state.rightClicked++; });
     ct.addEventListener('dblclick', () => { window.__state.dblClicked++; });
@@ -181,13 +190,16 @@ const HTML_PAGE1 = `<!doctype html>
 
 const server = http.createServer((req, res) => {
   if (req.url === '/page1') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Set-Cookie': ['cb_public=hello123; Path=/', 'cb_secret=httponly_val; Path=/; HttpOnly'],
+    });
     res.end(HTML_PAGE1);
   } else if (req.url === '/page2') {
     page2Loads++;
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'max-age=3600' });
     res.end(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1" /><title>E2E Page 2 (#${page2Loads})</title></head><body><h1>Page 2 Load ${page2Loads}</h1></body></html>`);
-  } else if (req.url === '/api/data') {
+  } else if (req.url && req.url.startsWith('/api/data')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, marker: 'e2e-body-123' }));
   } else if (req.url === '/csp') {
@@ -418,6 +430,86 @@ try {
   check('snapshot works on strict-CSP page', cspSnap.includes('CSP Button'));
   const cspScroll = j(await callTool('scroll', { tabId, direction: 'down', amount: 300 }));
   check('scroll works on strict-CSP page', cspScroll.ok === true && cspScroll.scrollY >= 250);
+
+  // Navigate back to /page1 to verify all remaining core bridge tools end-to-end.
+  await callTool('navigate', { tabId, url: `${BASE}/page1` });
+  await callTool('wait_for', { tabId, text: 'E2E Fixture Page 1', timeoutMs: 5000 });
+
+  console.log('\n12. Core Read, Cookies, Snapshot scoping & List/Close Tabs:');
+  const tabsBefore = j(await callTool('list_tabs'));
+  check('list_tabs includes our scratch tab', Array.isArray(tabsBefore) && tabsBefore.some((t) => t.tabId === tabId));
+  const readText = (await callTool('read', { tabId, format: 'text', selector: '#read-scope' })).text || '';
+  check('read text scoped to selector works', readText.includes('Scoped Article') && !readText.includes('Offscreen Drop'));
+  const readMd = (await callTool('read', { tabId, format: 'markdown', selector: '#read-scope' })).text || '';
+  check('read markdown scoped to selector works', readMd.includes('Scoped Article') && readMd.includes('Exact scoped paragraph'));
+  const readHtml = (await callTool('read', { tabId, format: 'html', selector: '#read-scope' })).text || '';
+  check('read html returns element markup', readHtml.includes('<h2>Scoped Article</h2>'));
+  const snapScoped = (await callTool('snapshot', { tabId, selector: '#qa-form', interactiveOnly: true })).text || '';
+  check('snapshot selector + interactiveOnly scopes output', snapScoped.includes('Submit Form') && !snapScoped.includes('Shadow Button'));
+  const cookieRes = j(await callTool('cookies', { tabId }));
+  const httpOnlyCookie = (cookieRes.cookies || []).find((c) => c.name === 'cb_secret');
+  const publicCookie = (cookieRes.cookies || []).find((c) => c.name === 'cb_public');
+  check('cookies reads both regular and httpOnly cookies', publicCookie?.value === 'hello123' && httpOnlyCookie?.value === 'httponly_val' && httpOnlyCookie?.httpOnly === true, JSON.stringify(cookieRes.cookies));
+  const cookieByUrl = j(await callTool('cookies', { url: `${BASE}/page1` }));
+  check('cookies by explicit url works', (cookieByUrl.cookies || []).some((c) => c.name === 'cb_secret'));
+
+  console.log('\n13. Core Act (fill, select, hover, press_key modifiers, upload_file, wait_for gone/networkIdle):');
+  check('fill populates solo input', j(await callTool('fill', { tabId, selector: '#solo-fill', value: 'FilledValue' })).ok === true
+    && j(await callTool('exec', { tabId, code: 'return document.getElementById("solo-fill").value;' })) === 'FilledValue');
+  const selRes = j(await callTool('select', { tabId, selector: '#solo-select', label: 'Beta' }));
+  check('select by label updates <select>', selRes.ok === true && selRes.value === 'b'
+    && j(await callTool('exec', { tabId, code: 'return document.getElementById("solo-select").value;' })) === 'b');
+  check('hover fires mouseenter listener', j(await callTool('hover', { tabId, selector: '#hover-target' })).ok === true
+    && j(await callTool('exec', { tabId, code: 'return window.__state.hovered;' })) === true);
+  await callTool('press_key', { tabId, selector: '#sh-input', key: 'ArrowDown', modifiers: ['Shift'] });
+  check('press_key forwards Shift modifier', j(await callTool('exec', { tabId, code: 'return window.__state.modKey;' })) === 'Shift+ArrowDown');
+
+  const sampleUpload = join(tmpRoot, 'sample-upload.txt');
+  writeFileSync(sampleUpload, 'hello upload content');
+  const upRes = j(await callTool('upload_file', { tabId, selector: '#f-file', filePaths: [sampleUpload] }));
+  const uploadedMeta = j(await callTool('exec', { tabId, code: 'const f = document.getElementById("f-file").files[0]; return f ? { name: f.name, size: f.size } : null;' }));
+  check('upload_file sets real file on <input type="file">', upRes.ok === true && uploadedMeta?.name === 'sample-upload.txt' && uploadedMeta?.size === 20, JSON.stringify({ upRes, uploadedMeta }));
+
+  await callTool('exec', { tabId, code: 'setTimeout(() => document.getElementById("vanish-me")?.remove(), 150); return true;' });
+  check('wait_for gone:true waits until element disappears', j(await callTool('wait_for', { tabId, selector: '#vanish-me', gone: true, timeoutMs: 3000 })).ok === true);
+  check('wait_for networkIdle resolves when quiet', j(await callTool('wait_for', { tabId, networkIdle: true, idleMs: 200, timeoutMs: 3000 })).ok === true);
+
+  console.log('\n14. Observability & Media (console_capture, network_capture webRequest, emulate_media, screenshot clip/fullPage):');
+  await callTool('console_capture', { action: 'start', tabId });
+  await callTool('exec', { tabId, code: 'console.log("e2e-log-msg"); console.warn("e2e-warn-msg"); console.error("e2e-err-msg"); return true;' });
+  const cc = j(await callTool('console_capture', { action: 'stop', tabId }));
+  check('console_capture records log/warn/error entries', cc.count >= 3
+    && cc.logs.some((l) => l.level === 'log' && l.text.includes('e2e-log-msg'))
+    && cc.logs.some((l) => l.level === 'warn' && l.text.includes('e2e-warn-msg'))
+    && cc.logs.some((l) => l.level === 'error' && l.text.includes('e2e-err-msg')), JSON.stringify(cc));
+
+  await callTool('network_capture', { action: 'start', tabId });
+  await callTool('exec', { tabId, code: `await fetch('${BASE}/api/data?wr=1', {cache:'no-store'}); return true;` });
+  await sleep(300);
+  const wr = j(await callTool('network_capture', { action: 'stop' }));
+  check('network_capture zero-banner webRequest mode captures request', (wr.requests || []).some((r) => r.url.includes('/api/data?wr=1') && r.status === 200), JSON.stringify(wr));
+
+  await callTool('emulate_media', { tabId, colorScheme: 'dark', reducedMotion: 'reduce' });
+  const mediaOn = j(await callTool('exec', { tabId, code: 'return { dark: matchMedia("(prefers-color-scheme: dark)").matches, reduced: matchMedia("(prefers-reduced-motion: reduce)").matches };' }));
+  check('emulate_media forces dark scheme and reduced motion', mediaOn.dark === true && mediaOn.reduced === true, JSON.stringify(mediaOn));
+  await callTool('emulate_media', { tabId, reset: true });
+  const mediaOff = j(await callTool('exec', { tabId, code: 'return matchMedia("(prefers-reduced-motion: reduce)").matches;' }));
+  check('emulate_media reset clears override', mediaOff === false, JSON.stringify(mediaOff));
+
+  const ssClip = await callTool('screenshot', { tabId, selector: '#read-scope' });
+  check('screenshot element-clip returns image', ssClip.image === true && ssClip.bytes > 100);
+  const ssFull = await callTool('screenshot', { tabId, fullPage: true });
+  check('screenshot fullPage returns image', ssFull.image === true && ssFull.bytes > 100);
+
+  console.log('\n15. Error propagation & explicit close_tab verification:');
+  const execErr = await callTool('exec', { tabId, code: 'throw new Error("boom-e2e");' });
+  check('exec surfaces thrown JS errors', execErr.isError === true && /boom-e2e/.test(execErr.text), JSON.stringify(execErr));
+  const execDbgErr = await callTool('exec', { tabId, viaDebugger: true, code: 'throw new Error("boom-dbg");' });
+  check('exec viaDebugger surfaces thrown JS errors', execDbgErr.isError === true && /boom-dbg/.test(execDbgErr.text), JSON.stringify(execDbgErr));
+  await callTool('close_tab', { tabId: fgTabId });
+  openedTabs.splice(openedTabs.indexOf(fgTabId), 1);
+  const tabsAfterClose = j(await callTool('list_tabs'));
+  check('close_tab removes tab from list_tabs', !tabsAfterClose.some((t) => t.tabId === fgTabId));
 } catch (e) {
   fails.push('harness: ' + (e?.message || e));
   console.log('  ❌ harness error:', e?.stack || e);
