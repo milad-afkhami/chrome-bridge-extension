@@ -52,6 +52,13 @@ const handlers = {
   select: (p) => ({ ok: true, value: p.value ?? null, label: p.label ?? null, index: p.index ?? null }),
   emulate_media: (p) => ({ ok: true, colorScheme: p.colorScheme ?? null, reset: !!p.reset }),
   wait_for: (p) => ({ ok: true, networkIdle: !!p.networkIdle, waitedMs: 1 }),
+  scroll: (p) => ({ ok: true, scrollX: 0, scrollY: p.y ?? 400, maxScrollX: 0, maxScrollY: 1200, viewportWidth: 1280, viewportHeight: 800, atTop: false, atBottom: false }),
+  drag: (p) => ({ ok: true, from: { x: p.fromX ?? 10, y: p.fromY ?? 20 }, to: { x: p.toX ?? 100, y: p.toY ?? 200 }, steps: p.steps ?? 10 }),
+  fill_form: (p) => ({ ok: true, count: p.fields.length, failed: 0, results: p.fields.map((f) => ({ ok: true, target: f.ref || f.selector })) }),
+  handle_dialog: (p) => ({ ok: true, action: p.action, ...(p.promptText != null ? { promptText: p.promptText } : {}) }),
+  emulate: (p) => (p.reset ? { ok: true, reset: true } : { ok: true, applied: { network: p.network, width: p.width, height: p.height } }),
+  click: (p) => ({ ok: true, clicked: p.x != null ? { x: p.x, y: p.y } : (p.ref || p.selector), button: p.button || 'left', clickCount: p.clickCount || 1 }),
+  navigate: (p) => ({ ok: true, tabId: p.tabId, action: p.action || 'url', ...(p.url ? { url: p.url } : {}) }),
 };
 
 const transport = new StdioClientTransport({ command: 'node', args: [SERVER], env: { ...process.env, BRIDGE_PORT: String(PORT) } });
@@ -76,8 +83,12 @@ try {
   check('close_tab description preserves pre-existing tabs',
     byName.close_tab?.description?.includes('pre-existing tab'));
   check('ping tool registered', !!byName.ping);
-  check('tool count remains stable and discoverable', tools.length === 20 && byName.list_tabs && byName.open_tab);
-  const explicitTabTools = ['exec', 'read', 'snapshot', 'click', 'fill', 'hover', 'wait_for', 'console_capture', 'navigate', 'close_tab', 'screenshot', 'press_key', 'select', 'emulate_media', 'upload_file'];
+  check('tool count remains stable and discoverable', tools.length === 25 && byName.list_tabs && byName.open_tab);
+  const explicitTabTools = [
+    'exec', 'read', 'snapshot', 'click', 'fill', 'hover', 'wait_for', 'console_capture',
+    'navigate', 'close_tab', 'screenshot', 'press_key', 'select', 'emulate_media', 'upload_file',
+    'scroll', 'drag', 'fill_form', 'handle_dialog', 'emulate',
+  ];
   check('tab-targeting schemas require explicit tabId', explicitTabTools.every((name) => byName[name]?.inputSchema?.required?.includes('tabId')));
   check('exec exposes viaDebugger param', !!byName.exec?.inputSchema?.properties?.viaDebugger);
   check('network_capture exposes bodies param', !!byName.network_capture?.inputSchema?.properties?.bodies);
@@ -89,6 +100,21 @@ try {
   check('select tool registered', !!byName.select?.inputSchema?.properties?.value);
   check('emulate_media tool registered', !!byName.emulate_media?.inputSchema?.properties?.colorScheme);
   check('wait_for exposes networkIdle param', !!byName.wait_for?.inputSchema?.properties?.networkIdle);
+  check('click exposes coordinate/button/clickCount params', !!byName.click?.inputSchema?.properties?.x
+    && !!byName.click?.inputSchema?.properties?.y
+    && !!byName.click?.inputSchema?.properties?.button
+    && !!byName.click?.inputSchema?.properties?.clickCount);
+  check('navigate exposes action + ignoreCache params', !!byName.navigate?.inputSchema?.properties?.action
+    && !!byName.navigate?.inputSchema?.properties?.ignoreCache);
+  check('scroll tool registered', !!byName.scroll?.inputSchema?.properties?.direction
+    && !!byName.scroll?.inputSchema?.properties?.intoView);
+  check('drag tool registered', !!byName.drag?.inputSchema?.properties?.fromRef
+    && !!byName.drag?.inputSchema?.properties?.toX);
+  check('fill_form tool registered', !!byName.fill_form?.inputSchema?.properties?.fields);
+  check('handle_dialog tool registered', !!byName.handle_dialog?.inputSchema?.properties?.action
+    && !!byName.handle_dialog?.inputSchema?.properties?.promptText);
+  check('emulate tool registered', !!byName.emulate?.inputSchema?.properties?.network
+    && !!byName.emulate?.inputSchema?.properties?.geolocation);
 
   // 2. ping — healthy (extension connected)
   console.log('\nping (healthy):');
@@ -146,6 +172,33 @@ try {
   const wi = jsonOf(await client.callTool({ name: 'wait_for', arguments: { tabId: 7, networkIdle: true } }));
   check('wait_for networkIdle reaches extension', received.some((r) => r.action === 'wait_for' && r.params.networkIdle === true));
   check('wait_for networkIdle returns ok', wi.ok === true);
+
+  // 6b. Antigravity-benchmarked tools forwarding (scroll, drag, fill_form, handle_dialog, emulate, rich click, history navigate)
+  console.log('\nNew browser primitives forwarding:');
+  const sc = jsonOf(await client.callTool({ name: 'scroll', arguments: { tabId: 7, direction: 'down', amount: 500 } }));
+  check('scroll forwards direction + amount', received.some((r) => r.action === 'scroll' && r.params.direction === 'down' && r.params.amount === 500));
+  check('scroll returns metrics', sc.ok === true && sc.scrollY === 400);
+  const clk = jsonOf(await client.callTool({ name: 'click', arguments: { tabId: 7, x: 120, y: 240, button: 'right', clickCount: 2 } }));
+  check('click forwards x/y/button/clickCount', received.some((r) => r.action === 'click' && r.params.x === 120 && r.params.y === 240 && r.params.button === 'right' && r.params.clickCount === 2));
+  check('click returns button + clickCount', clk.ok === true && clk.button === 'right' && clk.clickCount === 2);
+  const dr = jsonOf(await client.callTool({ name: 'drag', arguments: { tabId: 7, fromX: 10, fromY: 20, toX: 150, toY: 250, steps: 5 } }));
+  check('drag forwards coordinates + steps', received.some((r) => r.action === 'drag' && r.params.fromX === 10 && r.params.toX === 150 && r.params.steps === 5));
+  check('drag returns ok', dr.ok === true && dr.steps === 5);
+  const ff = jsonOf(await client.callTool({ name: 'fill_form', arguments: { tabId: 7, fields: [{ ref: 'e1', value: 'Alice' }, { selector: '#agree', checked: true }], submit: true } }));
+  check('fill_form forwards fields + submit', received.some((r) => r.action === 'fill_form' && r.params.fields?.length === 2 && r.params.submit === true));
+  check('fill_form returns count', ff.ok === true && ff.count === 2);
+  const hd = jsonOf(await client.callTool({ name: 'handle_dialog', arguments: { tabId: 7, action: 'accept', promptText: 'yes' } }));
+  check('handle_dialog forwards action + promptText', received.some((r) => r.action === 'handle_dialog' && r.params.action === 'accept' && r.params.promptText === 'yes'));
+  check('handle_dialog returns ok', hd.ok === true && hd.promptText === 'yes');
+  const emu = jsonOf(await client.callTool({ name: 'emulate', arguments: { tabId: 7, width: 390, height: 844, network: 'slow3g', cpuThrottling: 4, geolocation: { latitude: 35.7, longitude: 51.4 }, userAgent: 'TestUA' } }));
+  check('emulate forwards device/network/cpu/geo/ua', received.some((r) => r.action === 'emulate' && r.params.width === 390 && r.params.network === 'slow3g' && r.params.cpuThrottling === 4 && r.params.geolocation?.latitude === 35.7 && r.params.userAgent === 'TestUA'));
+  check('emulate returns ok', emu.ok === true && emu.applied?.network === 'slow3g');
+  const navBack = jsonOf(await client.callTool({ name: 'navigate', arguments: { tabId: 7, action: 'back' } }));
+  check('navigate forwards action:"back" without url', received.some((r) => r.action === 'navigate' && r.params.action === 'back' && r.params.url === undefined));
+  check('navigate back returns ok', navBack.ok === true && navBack.action === 'back');
+  const navReload = jsonOf(await client.callTool({ name: 'navigate', arguments: { tabId: 7, action: 'reload', ignoreCache: true } }));
+  check('navigate forwards reload + ignoreCache', received.some((r) => r.action === 'navigate' && r.params.action === 'reload' && r.params.ignoreCache === true));
+  check('navigate reload returns ok', navReload.ok === true && navReload.action === 'reload');
 
   // 7. ping — degraded (extension gone) must NOT throw
   console.log('\nping (extension down):');

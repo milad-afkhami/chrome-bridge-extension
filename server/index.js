@@ -214,7 +214,7 @@ const BRIDGE_CAPABILITIES = {
 };
 
 const server = new McpServer(
-  { name: 'chrome-bridge', version: '0.5.0' },
+  { name: 'chrome-bridge', version: '0.6.0' },
   { instructions: TAB_LIFECYCLE_INSTRUCTIONS },
 );
 
@@ -296,15 +296,23 @@ server.registerTool('snapshot',
 server.registerTool('click',
   {
     description:
-      'Click an element by its snapshot ref (preferred) or a CSS selector. Scrolls it into view first. ' +
-      'Runs in the page in the background — no focus change, no banner, works on strict-CSP sites.',
+      'Click an element by its snapshot ref (preferred), CSS selector, or viewport pixel coordinates (x, y). ' +
+      'Default left single-click on a ref/selector runs in the page in the background — no focus change, ' +
+      'no banner, works on strict-CSP sites and open Shadow DOM. Pass x+y (for canvas/maps/SVG/screenshots), ' +
+      'button:"right"|"middle", or clickCount:2|3 (double/triple-click) to dispatch trusted mouse events via ' +
+      'the DevTools protocol (briefly shows the "being debugged" banner, then detaches).',
     inputSchema: {
       ref: z.string().optional().describe('A ref from snapshot, e.g. "e7".'),
       selector: z.string().optional().describe('CSS selector (use if you have no ref).'),
+      x: z.number().optional().describe('Viewport X coordinate in CSS px (provide with y for pixel clicks).'),
+      y: z.number().optional().describe('Viewport Y coordinate in CSS px (provide with x for pixel clicks).'),
+      button: z.enum(['left', 'right', 'middle']).optional().describe('Mouse button (default "left").'),
+      clickCount: z.number().int().min(1).max(3).optional().describe('1 = single (default), 2 = double-click, 3 = triple-click.'),
       tabId: z.number().describe('Target tab id from list_tabs (required).'),
     },
   },
-  async ({ ref, selector, tabId }) => out(await call('click', { ref, selector, tabId })));
+  async ({ ref, selector, x, y, button, clickCount, tabId }) =>
+    out(await call('click', { ref, selector, x, y, button, clickCount, tabId })));
 
 server.registerTool('fill',
   {
@@ -384,10 +392,19 @@ server.registerTool('cookies',
 
 server.registerTool('navigate',
   {
-    description: 'Navigate a tab to a URL in the background (does not focus/raise it). Requires a tabId — use list_tabs to target an existing tab, or open_tab to start fresh. Never touches your focused tab.',
-    inputSchema: { url: z.string(), tabId: z.number().describe('Target tab id from list_tabs or open_tab (required).') },
+    description:
+      'Navigate a tab in the background (does not focus/raise it, no debugger banner). ' +
+      'Default action:"url" navigates to url; action:"back" / "forward" traverses tab history; ' +
+      'action:"reload" reloads the tab (set ignoreCache:true for a hard reload). Requires a tabId — ' +
+      'use list_tabs to target an existing tab, or open_tab to start fresh. Never touches your focused tab.',
+    inputSchema: {
+      url: z.string().optional().describe('Target URL (required when action is "url" or omitted).'),
+      action: z.enum(['url', 'back', 'forward', 'reload']).optional().describe('Navigation action (default "url").'),
+      ignoreCache: z.boolean().optional().describe('With action:"reload", bypass the browser cache (hard reload).'),
+      tabId: z.number().describe('Target tab id from list_tabs or open_tab (required).'),
+    },
   },
-  async ({ url, tabId }) => out(await call('navigate', { url, tabId })));
+  async ({ url, action, ignoreCache, tabId }) => out(await call('navigate', { url, action, ignoreCache, tabId })));
 
 server.registerTool('open_tab',
   {
@@ -533,6 +550,116 @@ server.registerTool('network_capture',
     },
   },
   async ({ action, tabId, bodies }) => out(await call('network_capture', { action, tabId, bodies }, 60000)));
+
+server.registerTool('scroll',
+  {
+    description:
+      'Scroll a page or a scrollable container (by snapshot ref or CSS selector) in the background — ' +
+      'no focus change, no debugger banner, works on strict-CSP sites and open Shadow DOM. ' +
+      'Scroll by direction ("down"|"up"|"left"|"right", default 80% of viewport/container or explicit amount px), ' +
+      'jump to:"top"|"bottom", set exact x/y, or pass ref/selector with intoView:true (or no offset) to scroll ' +
+      'that element into view. Returns {ok, scrollX, scrollY, maxScrollX, maxScrollY, viewportWidth, viewportHeight, atTop, atBottom}.',
+    inputSchema: {
+      tabId: z.number().describe('Target tab id from list_tabs (required).'),
+      direction: z.enum(['down', 'up', 'left', 'right']).optional().describe('Scroll direction (default "down" when no other mode is given).'),
+      amount: z.number().min(0).optional().describe('Pixels to scroll with direction (defaults to ~80% of viewport/container).'),
+      to: z.enum(['top', 'bottom']).optional().describe('Jump directly to the top or bottom.'),
+      x: z.number().optional().describe('Absolute horizontal scroll position in px.'),
+      y: z.number().optional().describe('Absolute vertical scroll position in px.'),
+      ref: z.string().optional().describe('Snapshot ref of a scrollable container (with offset) or element to scroll into view.'),
+      selector: z.string().optional().describe('CSS selector of a scrollable container (with offset) or element to scroll into view.'),
+      intoView: z.boolean().optional().describe('Scroll the ref/selector element into the center of the viewport.'),
+    },
+  },
+  async ({ tabId, direction, amount, to, x, y, ref, selector, intoView }) =>
+    out(await call('scroll', { tabId, direction, amount, to, x, y, ref, selector, intoView })));
+
+server.registerTool('drag',
+  {
+    description:
+      'Drag and drop from a source (fromRef, fromSelector, or fromX+fromY) to a target ' +
+      '(toRef, toSelector, or toX+toY) using smooth interpolated mouse events via the DevTools protocol. ' +
+      'Works for sliders, sortable/Kanban lists, canvas interactions, and HTML5/pointer drag-and-drop. ' +
+      'Briefly shows the "being debugged" banner, then detaches.',
+    inputSchema: {
+      tabId: z.number().describe('Target tab id from list_tabs (required).'),
+      fromRef: z.string().optional().describe('Snapshot ref of the source element.'),
+      fromSelector: z.string().optional().describe('CSS selector of the source element.'),
+      fromX: z.number().optional().describe('Source viewport X coordinate (CSS px, provide with fromY).'),
+      fromY: z.number().optional().describe('Source viewport Y coordinate (CSS px, provide with fromX).'),
+      toRef: z.string().optional().describe('Snapshot ref of the destination element.'),
+      toSelector: z.string().optional().describe('CSS selector of the destination element.'),
+      toX: z.number().optional().describe('Destination viewport X coordinate (CSS px, provide with toY).'),
+      toY: z.number().optional().describe('Destination viewport Y coordinate (CSS px, provide with toX).'),
+      steps: z.number().int().min(1).max(50).optional().describe('Intermediate pointer-move steps (default 10).'),
+    },
+  },
+  async ({ tabId, fromRef, fromSelector, fromX, fromY, toRef, toSelector, toX, toY, steps }) =>
+    out(await call('drag', { tabId, fromRef, fromSelector, fromX, fromY, toRef, toSelector, toX, toY, steps }, 60000)));
+
+server.registerTool('fill_form',
+  {
+    description:
+      'Fill multiple form fields (text inputs, textareas, contenteditables, <select> dropdowns, ' +
+      'checkboxes, and radio buttons) in a single round-trip — faster than calling fill/select/click ' +
+      'one by one. Runs in the page in the background — no focus change, no banner, works on strict-CSP ' +
+      'sites and open Shadow DOM. Returns per-field status.',
+    inputSchema: {
+      tabId: z.number().describe('Target tab id from list_tabs (required).'),
+      fields: z.array(z.object({
+        ref: z.string().optional().describe('Snapshot ref, e.g. "e4".'),
+        selector: z.string().optional().describe('CSS selector (use if you have no ref).'),
+        value: z.string().optional().describe('Text value (or option value for <select>).'),
+        label: z.string().optional().describe('Visible option text for <select>.'),
+        index: z.number().int().min(0).optional().describe('Zero-based option index for <select>.'),
+        checked: z.boolean().optional().describe('Target checked state for checkbox/radio inputs.'),
+      })).min(1).describe('Ordered list of form fields to populate.'),
+      submit: z.boolean().optional().describe('Submit the enclosing form after filling all fields.'),
+    },
+  },
+  async ({ tabId, fields, submit }) => out(await call('fill_form', { tabId, fields, submit })));
+
+server.registerTool('handle_dialog',
+  {
+    description:
+      'Accept or dismiss an active native browser JavaScript dialog (alert, confirm, prompt, beforeunload) ' +
+      'on a tab via the DevTools protocol so modal dialogs do not block scripting. Briefly shows the ' +
+      '"being debugged" banner, then detaches.',
+    inputSchema: {
+      tabId: z.number().describe('Target tab id from list_tabs (required).'),
+      action: z.enum(['accept', 'dismiss']).describe('"accept" (OK) or "dismiss" (Cancel).'),
+      promptText: z.string().optional().describe('Text to enter into a prompt() dialog when accepting.'),
+    },
+  },
+  async ({ tabId, action, promptText }) => out(await call('handle_dialog', { tabId, action, promptText })));
+
+server.registerTool('emulate',
+  {
+    description:
+      'Persistently emulate device viewport, network conditions, CPU throttling, geolocation, and/or ' +
+      'user-agent on a tab for realistic responsive/mobile/offline QA across subsequent snapshot, click, ' +
+      'scroll, navigate, and screenshot calls. Holds a DevTools session open (so the "being debugged" ' +
+      'banner stays up) until emulate {tabId, reset:true} clears all overrides and detaches. Repeat calls ' +
+      'update overrides in place without stacking sessions.',
+    inputSchema: {
+      tabId: z.number().describe('Target tab id from list_tabs (required).'),
+      width: z.number().int().min(1).optional().describe('Persistent emulated viewport width (CSS px, provide with height).'),
+      height: z.number().int().min(1).optional().describe('Persistent emulated viewport height (CSS px, provide with width).'),
+      deviceScaleFactor: z.number().min(0).optional().describe('Device pixel ratio (default 2 when width+height given).'),
+      mobile: z.boolean().optional().describe('Emulate mobile viewport metadata (default true when width+height given).'),
+      network: z.enum(['offline', 'slow3g', 'fast3g', '4g', 'online']).optional().describe('Network throttling preset.'),
+      cpuThrottling: z.number().min(1).max(20).optional().describe('CPU slowdown multiplier (1 = none, 4 = 4x slower).'),
+      geolocation: z.object({
+        latitude: z.number().min(-90).max(90),
+        longitude: z.number().min(-180).max(180),
+        accuracy: z.number().min(0).optional(),
+      }).optional().describe('Override navigator.geolocation coordinates.'),
+      userAgent: z.string().optional().describe('Override navigator.userAgent and User-Agent request header.'),
+      reset: z.boolean().optional().describe('Clear all emulation overrides on this tab and detach.'),
+    },
+  },
+  async ({ tabId, width, height, deviceScaleFactor, mobile, network, cpuThrottling, geolocation, userAgent, reset }) =>
+    out(await call('emulate', { tabId, width, height, deviceScaleFactor, mobile, network, cpuThrottling, geolocation, userAgent, reset })));
 
 // Start the bridge, then connect MCP.
 startHub();
