@@ -7,11 +7,13 @@
 // Needs: the extension reloaded to 0.5.0, Chrome running, internet.
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SERVER = join(HERE, '..', 'index.js');
+const EXPECTED_VERSION = JSON.parse(readFileSync(join(HERE, '..', '..', 'extension', 'manifest.json'), 'utf8')).version;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 let passed = 0; const fails = [];
@@ -37,15 +39,15 @@ try {
   await client.connect(transport);
   await sleep(600); // let the controller connect to the hub
 
-  // 1. ping — proves the extension is reloaded to 0.5.0
+  // 1. ping — proves the extension is reloaded to manifest.json version
   console.log('\n1. ping / health:');
   const ping = j(await callTool('ping'));
   console.log('   ' + JSON.stringify(ping).slice(0, 300));
   check('ping ok:true', ping.ok === true);
-  check('extension reloaded to 0.5.0', ping.extension?.version === '0.5.0', 'got ' + ping.extension?.version + ' (reload the extension at chrome://extensions)');
+  check(`extension reloaded to ${EXPECTED_VERSION}`, ping.extension?.version === EXPECTED_VERSION, 'got ' + ping.extension?.version + ' (reload the extension at chrome://extensions)');
   check('ping reports tabCount', typeof ping.extension?.tabCount === 'number');
 
-  if (ping.extension?.version !== '0.5.0') throw new Error('extension not reloaded — aborting live tests');
+  if (ping.extension?.version !== EXPECTED_VERSION) throw new Error('extension not reloaded — aborting live tests');
 
   // scratch tab for the CSP test (don't touch the user's real tabs)
   const opened = j(await callTool('open_tab', { url: 'https://github.com/', active: false }));

@@ -174,6 +174,8 @@ const cdpCalls = [];
 const attachedTabs = new Set();
 let onDetachListener = null;
 let failNextCdpMethod = null;
+let mockTabActive = true;
+const mockPrevActiveTabId = 99;
 
 const chromeMock = {
   runtime: {
@@ -191,8 +193,8 @@ const chromeMock = {
     onErrorOccurred: { addListener() {} },
   },
   tabs: {
-    query: async () => [{ id: 7, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }],
-    get: async (tabId) => ({ id: tabId, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }),
+    query: async () => [{ id: mockTabActive ? 7 : mockPrevActiveTabId, url: 'https://example.test/', title: 'Example', active: true, windowId: 1 }],
+    get: async (tabId) => ({ id: tabId, url: 'https://example.test/', title: 'Example', active: mockTabActive, windowId: 1 }),
     captureVisibleTab: async () => { tabCalls.push({ fn: 'captureVisibleTab' }); return 'data:image/png;base64,VIS'; },
     update: async (tabId, opts) => { tabCalls.push({ fn: 'update', tabId, opts }); },
     goBack: async (tabId) => { tabCalls.push({ fn: 'goBack', tabId }); },
@@ -369,6 +371,7 @@ cdpCalls.length = 0;
 const hd1 = await handle('handle_dialog', { tabId: 7, action: 'accept', promptText: 'hello' });
 const dlgCall = cdpCalls.find((c) => c.method === 'Page.handleJavaScriptDialog');
 check('handle_dialog sends Page.handleJavaScriptDialog with promptText', hd1.ok && dlgCall?.params?.accept === true && dlgCall?.params?.promptText === 'hello');
+check('handle_dialog does NOT call Page.enable (avoids renderer deadlock)', !cdpCalls.some((c) => c.method === 'Page.enable'));
 check('handle_dialog detaches debugger', !attachedTabs.has(7) && !dbgRefs.has(7));
 await checkRejects('handle_dialog invalid action rejects', handle('handle_dialog', { tabId: 7, action: 'ignore' }), /accept.*dismiss/);
 
@@ -476,6 +479,29 @@ check('wait_for selector pierces open Shadow DOM', wfShadow.ok === true);
 dom.els.shadowEmail.focused = false;
 await handle('press_key', { tabId: 7, key: 'Enter', selector: '#shadow-email' });
 check('press_key selector pierces open Shadow DOM', dom.els.shadowEmail.focused === true);
+
+// 8. Background tab activation + focus restore for CDP input tools (click/drag/press_key)
+mockTabActive = false;
+tabCalls.length = 0;
+await handle('click', { tabId: 7, x: 50, y: 50, button: 'right' });
+check('CDP click on background tab briefly activates and restores previous active tab',
+  tabCalls.length === 2
+  && tabCalls[0].fn === 'update' && tabCalls[0].tabId === 7 && tabCalls[0].opts.active === true
+  && tabCalls[1].fn === 'update' && tabCalls[1].tabId === mockPrevActiveTabId && tabCalls[1].opts.active === true);
+tabCalls.length = 0;
+await handle('drag', { tabId: 7, fromX: 0, fromY: 0, toX: 20, toY: 20, steps: 1 });
+check('drag on background tab briefly activates and restores previous active tab',
+  tabCalls.length === 2 && tabCalls[0].tabId === 7 && tabCalls[1].tabId === mockPrevActiveTabId);
+tabCalls.length = 0;
+await handle('press_key', { tabId: 7, key: 'Escape' });
+check('press_key on background tab briefly activates and restores previous active tab',
+  tabCalls.length === 2 && tabCalls[0].tabId === 7 && tabCalls[1].tabId === mockPrevActiveTabId);
+// Restore happens even if CDP call fails
+tabCalls.length = 0;
+failNextCdpMethod = 'Input.dispatchKeyEvent';
+await checkRejects('press_key error still restores previous active tab', handle('press_key', { tabId: 7, key: 'Escape' }), /simulated CDP failure/);
+check('previous active tab restored after CDP error', tabCalls.length === 2 && tabCalls[1].tabId === mockPrevActiveTabId);
+mockTabActive = true;
 
 console.log(`\n${passed} passed, ${fails.length} failed`);
 process.exit(fails.length ? 1 : 0);

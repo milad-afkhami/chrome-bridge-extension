@@ -239,6 +239,26 @@ async function resolveCdpElementCenter(tabId, ref, selector, label, mode = 'ifNe
   return { x: Math.round(box.x), y: Math.round(box.y), inViewport: !!box.inViewport, sel };
 }
 
+// Chromium's RenderWidgetHost drops CDP Input.dispatchMouseEvent/dispatchKeyEvent
+// when a tab is hidden (background). Briefly activate the tab for the duration of
+// the CDP input call and restore the user's previous active tab immediately after.
+async function withVisibleTab(tabId, fn) {
+  const tab = await chrome.tabs.get(tabId);
+  const [prev] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
+  const flash = !tab.active;
+  if (flash) {
+    await chrome.tabs.update(tabId, { active: true });
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  try {
+    return await fn();
+  } finally {
+    if (flash && prev && prev.id !== tabId) {
+      await chrome.tabs.update(prev.id, { active: true }).catch(() => {});
+    }
+  }
+}
+
 // If the user cancels the debugger banner (or the tab closes), forget that tab's state.
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId == null) return;
@@ -544,25 +564,27 @@ async function handle(action, p) {
       }
       const useCdp = hasCoords || button !== 'left' || clickCount > 1;
       if (useCdp) {
-        await dbgAttach(tabId);
-        try {
-          let x, y, targetLabel;
-          if (hasCoords) {
-            x = p.x; y = p.y; targetLabel = { x, y };
-          } else {
-            const c = await resolveCdpElementCenter(tabId, p.ref || null, p.selector || null, 'click');
-            x = c.x; y = c.y; targetLabel = c.sel;
+        return await withVisibleTab(tabId, async () => {
+          await dbgAttach(tabId);
+          try {
+            let x, y, targetLabel;
+            if (hasCoords) {
+              x = p.x; y = p.y; targetLabel = { x, y };
+            } else {
+              const c = await resolveCdpElementCenter(tabId, p.ref || null, p.selector || null, 'click');
+              x = c.x; y = c.y; targetLabel = c.sel;
+            }
+            const buttons = MOUSE_BUTTON_BITS[button];
+            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
+            for (let i = 1; i <= clickCount; i++) {
+              await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons, clickCount: i });
+              await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: i });
+            }
+            return { ok: true, clicked: targetLabel, x, y, button, clickCount };
+          } finally {
+            await dbgDetach(tabId);
           }
-          const buttons = MOUSE_BUTTON_BITS[button];
-          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0 });
-          for (let i = 1; i <= clickCount; i++) {
-            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, buttons, clickCount: i });
-            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, buttons: 0, clickCount: i });
-          }
-          return { ok: true, clicked: targetLabel, x, y, button, clickCount };
-        } finally {
-          await dbgDetach(tabId);
-        }
+        });
       }
       const [res] = await chrome.scripting.executeScript({
         target: { tabId },
@@ -846,32 +868,34 @@ async function handle(action, p) {
       // A char is emitted for printable keys (and Space) unless a non-Shift modifier is held.
       const hasNonShift = mods.some((m) => m !== 'Shift');
       const text = known ? known.text : (printable ? key : undefined);
-      await dbgAttach(tabId);
-      try {
-        if (p.selector) {
-          const r = await dbg({ tabId }, 'Runtime.evaluate', {
-            expression:
-              '(() => {' +
-              ' const findDeep = (s, root = document) => {' +
-              '   const d = root.querySelector(s); if (d) return d;' +
-              '   for (const n of root.querySelectorAll("*")) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }' +
-              '   return null;' +
-              ' };' +
-              ' const el = findDeep(' + JSON.stringify(p.selector) + '); if (!el) return false; el.focus(); return true; })()',
-            returnByValue: true,
+      return await withVisibleTab(tabId, async () => {
+        await dbgAttach(tabId);
+        try {
+          if (p.selector) {
+            const r = await dbg({ tabId }, 'Runtime.evaluate', {
+              expression:
+                '(() => {' +
+                ' const findDeep = (s, root = document) => {' +
+                '   const d = root.querySelector(s); if (d) return d;' +
+                '   for (const n of root.querySelectorAll("*")) { if (n.shadowRoot) { const f = findDeep(s, n.shadowRoot); if (f) return f; } }' +
+                '   return null;' +
+                ' };' +
+                ' const el = findDeep(' + JSON.stringify(p.selector) + '); if (!el) return false; el.focus(); return true; })()',
+              returnByValue: true,
+            });
+            if (!(r && r.result && r.result.value)) throw new Error('press_key: element not found to focus: ' + p.selector);
+          }
+          const base = { modifiers, key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode };
+          await dbg({ tabId }, 'Input.dispatchKeyEvent', {
+            type: (text && !hasNonShift) ? 'keyDown' : 'rawKeyDown',
+            ...base, ...(text && !hasNonShift ? { text } : {}),
           });
-          if (!(r && r.result && r.result.value)) throw new Error('press_key: element not found to focus: ' + p.selector);
+          await dbg({ tabId }, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
+          return { ok: true, key };
+        } finally {
+          await dbgDetach(tabId);
         }
-        const base = { modifiers, key, code, windowsVirtualKeyCode: keyCode, nativeVirtualKeyCode: keyCode };
-        await dbg({ tabId }, 'Input.dispatchKeyEvent', {
-          type: (text && !hasNonShift) ? 'keyDown' : 'rawKeyDown',
-          ...base, ...(text && !hasNonShift ? { text } : {}),
-        });
-        await dbg({ tabId }, 'Input.dispatchKeyEvent', { type: 'keyUp', ...base });
-        return { ok: true, key };
-      } finally {
-        await dbgDetach(tabId);
-      }
+      });
     }
 
     case 'select': {
@@ -1021,48 +1045,50 @@ async function handle(action, p) {
       if (!Number.isInteger(steps) || steps < 1 || steps > 50) {
         throw new Error('drag: steps must be an integer between 1 and 50');
       }
-      await dbgAttach(tabId);
-      let pressed = false;
-      let lastX = 0;
-      let lastY = 0;
-      try {
-        // Validate destination exists before scrolling or pressing the mouse.
-        if (!hasToCoords) {
-          await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'none');
+      return await withVisibleTab(tabId, async () => {
+        await dbgAttach(tabId);
+        let pressed = false;
+        let lastX = 0;
+        let lastY = 0;
+        try {
+          // Validate destination exists before scrolling or pressing the mouse.
+          if (!hasToCoords) {
+            await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'none');
+          }
+          const from = hasFromCoords
+            ? { x: p.fromX, y: p.fromY }
+            : await resolveCdpElementCenter(tabId, p.fromRef || null, p.fromSelector || null, 'drag (from)', 'ifNeeded');
+          // Measure destination without scrolling so we don't shift `from` out from under the pointer.
+          let to = hasToCoords
+            ? { x: p.toX, y: p.toY, inViewport: true }
+            : await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'none');
+          lastX = from.x;
+          lastY = from.y;
+          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, button: 'none', buttons: 0 });
+          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1 });
+          pressed = true;
+          // If destination is off-screen, scroll it into view after mousePressed so drop coordinates are accurate.
+          if (!hasToCoords && !to.inViewport) {
+            to = await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'ifNeeded');
+          }
+          for (let i = 1; i <= steps; i++) {
+            const ix = Math.round(from.x + ((to.x - from.x) * i) / steps);
+            const iy = Math.round(from.y + ((to.y - from.y) * i) / steps);
+            lastX = ix;
+            lastY = iy;
+            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: ix, y: iy, button: 'left', buttons: 1 });
+            if (i < steps) await new Promise((r) => setTimeout(r, 15));
+          }
+          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', buttons: 0, clickCount: 1 });
+          pressed = false;
+          return { ok: true, from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y }, steps };
+        } finally {
+          if (pressed) {
+            await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastX, y: lastY, button: 'left', buttons: 0, clickCount: 1 }).catch(() => {});
+          }
+          await dbgDetach(tabId);
         }
-        const from = hasFromCoords
-          ? { x: p.fromX, y: p.fromY }
-          : await resolveCdpElementCenter(tabId, p.fromRef || null, p.fromSelector || null, 'drag (from)', 'ifNeeded');
-        // Measure destination without scrolling so we don't shift `from` out from under the pointer.
-        let to = hasToCoords
-          ? { x: p.toX, y: p.toY, inViewport: true }
-          : await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'none');
-        lastX = from.x;
-        lastY = from.y;
-        await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: from.x, y: from.y, button: 'none', buttons: 0 });
-        await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: from.x, y: from.y, button: 'left', buttons: 1, clickCount: 1 });
-        pressed = true;
-        // If destination is off-screen, scroll it into view after mousePressed so drop coordinates are accurate.
-        if (!hasToCoords && !to.inViewport) {
-          to = await resolveCdpElementCenter(tabId, p.toRef || null, p.toSelector || null, 'drag (to)', 'ifNeeded');
-        }
-        for (let i = 1; i <= steps; i++) {
-          const ix = Math.round(from.x + ((to.x - from.x) * i) / steps);
-          const iy = Math.round(from.y + ((to.y - from.y) * i) / steps);
-          lastX = ix;
-          lastY = iy;
-          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: ix, y: iy, button: 'left', buttons: 1 });
-          if (i < steps) await new Promise((r) => setTimeout(r, 15));
-        }
-        await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: to.x, y: to.y, button: 'left', buttons: 0, clickCount: 1 });
-        pressed = false;
-        return { ok: true, from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y }, steps };
-      } finally {
-        if (pressed) {
-          await dbg({ tabId }, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: lastX, y: lastY, button: 'left', buttons: 0, clickCount: 1 }).catch(() => {});
-        }
-        await dbgDetach(tabId);
-      }
+      });
     }
 
     case 'fill_form': {
@@ -1160,7 +1186,9 @@ async function handle(action, p) {
       }
       await dbgAttach(tabId);
       try {
-        await dbg({ tabId }, 'Page.enable', {});
+        // Do NOT call Page.enable here: Page.enable waits on the renderer main thread,
+        // which is blocked while a native JS modal dialog (alert/confirm/prompt) is open.
+        // Page.handleJavaScriptDialog is handled browser-side and works immediately.
         const accept = p.action === 'accept';
         const args = { accept };
         if (accept && p.promptText != null) args.promptText = String(p.promptText);
