@@ -54,9 +54,9 @@ so a session can't hijack the page you're working on. Only `list_tabs` and `open
 - `hover {ref?|selector?, tabId}` → dispatch real pointer/mouse-over events. Opens JS-driven hover
   menus (React/Vue/jQuery `onmouseenter`/`onmouseover`); **pure-CSS `:hover` menus won't open** —
   synthetic events can't drive CSS `:hover` (that needs the debugger, which we avoid).
-- `handle_dialog {action:"accept"|"dismiss", promptText?, tabId}` → accept or dismiss an active native
-  JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`) via CDP so modals don't wedge scripting. Brief
-  banner, then detaches.
+- `handle_dialog {action:"accept"|"dismiss", promptText?, tabId}` → arm a one-shot handler to accept
+  or dismiss the next native JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`) via CDP (call right
+  before the action that triggers the dialog). Detaches automatically once handled.
 - `navigate {url?, action?, ignoreCache?, tabId}` → background navigation of an existing tab: default
   `action:"url"` opens `url`, `"back"`/`"forward"` traverses tab history, `"reload"` reloads (with
   optional `ignoreCache:true`). Zero banner. (To start fresh, `open_tab` first.)

@@ -173,6 +173,7 @@ const tabCalls = [];
 const cdpCalls = [];
 const attachedTabs = new Set();
 let onDetachListener = null;
+const onEventListeners = [];
 let failNextCdpMethod = null;
 let mockTabActive = true;
 const mockPrevActiveTabId = 99;
@@ -221,7 +222,7 @@ const chromeMock = {
     },
   },
   debugger: {
-    onEvent: { addListener() {} },
+    onEvent: { addListener(fn) { onEventListeners.push(fn); } },
     onDetach: { addListener(fn) { onDetachListener = fn; } },
     attach: async ({ tabId }) => {
       attachedTabs.add(tabId);
@@ -366,13 +367,18 @@ const ffPartial = await handle('fill_form', { tabId: 7, fields: [{ selector: '#m
 check('fill_form reports missing field cleanly', ffPartial.ok === false && ffPartial.failed === 1 && ffPartial.results[0].error === 'not found');
 await checkRejects('fill_form empty fields rejects', handle('fill_form', { tabId: 7, fields: [] }), /non-empty array/);
 
-console.log('\nhandle_dialog (accept, promptText, dismiss):');
+console.log('\nhandle_dialog (arm, Page.javascriptDialogOpening, promptText, dismiss, idempotency):');
 cdpCalls.length = 0;
 const hd1 = await handle('handle_dialog', { tabId: 7, action: 'accept', promptText: 'hello' });
+check('handle_dialog arms with Page.enable and holds debugger session', hd1.ok && hd1.armed === true && attachedTabs.has(7) && dbgRefs.get(7) === 1 && cdpCalls.some((c) => c.method === 'Page.enable'));
+// Repeat arm updates in place without stacking refcount
+await handle('handle_dialog', { tabId: 7, action: 'accept', promptText: 'updated' });
+check('repeat handle_dialog updates arm without stacking dbgRefs', dbgRefs.get(7) === 1);
+for (const fn of onEventListeners) fn({ tabId: 7 }, 'Page.javascriptDialogOpening', { type: 'prompt', message: 'Q?' });
+await new Promise((r) => setTimeout(r, 10));
 const dlgCall = cdpCalls.find((c) => c.method === 'Page.handleJavaScriptDialog');
-check('handle_dialog sends Page.handleJavaScriptDialog with promptText', hd1.ok && dlgCall?.params?.accept === true && dlgCall?.params?.promptText === 'hello');
-check('handle_dialog does NOT call Page.enable (avoids renderer deadlock)', !cdpCalls.some((c) => c.method === 'Page.enable'));
-check('handle_dialog detaches debugger', !attachedTabs.has(7) && !dbgRefs.has(7));
+check('Page.javascriptDialogOpening dispatches Page.handleJavaScriptDialog with promptText', dlgCall?.params?.accept === true && dlgCall?.params?.promptText === 'updated');
+check('handle_dialog detaches debugger after handling dialog', !attachedTabs.has(7) && !dbgRefs.has(7));
 await checkRejects('handle_dialog invalid action rejects', handle('handle_dialog', { tabId: 7, action: 'ignore' }), /accept.*dismiss/);
 
 console.log('\nemulate (persistent session, idempotency, reset, rollback, onDetach):');
@@ -444,8 +450,10 @@ check('fill_form reports file input cleanly without crashing', ffEdge.results[1]
 // 5. handle_dialog dismiss omits promptText
 cdpCalls.length = 0;
 const hdDis = await handle('handle_dialog', { tabId: 7, action: 'dismiss', promptText: 'ignored' });
+for (const fn of onEventListeners) fn({ tabId: 7 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Sure?' });
+await new Promise((r) => setTimeout(r, 10));
 const disCall = cdpCalls.find((c) => c.method === 'Page.handleJavaScriptDialog');
-check('handle_dialog dismiss omits promptText', hdDis.ok && disCall?.params?.accept === false && !('promptText' in disCall.params));
+check('handle_dialog dismiss omits promptText', hdDis.ok && disCall?.params?.accept === false && !('promptText' in disCall.params) && !dbgRefs.has(7));
 
 // 6. emulate + screenshot + emulate_media + network_capture interactions
 cdpCalls.length = 0;

@@ -192,6 +192,35 @@ function onNetEvent(source, method, params) {
   }
 }
 chrome.debugger.onEvent.addListener(onNetEvent);
+
+// One-shot armed JS dialog handlers: tabId -> { accept, promptText, timer }.
+// Chromium's Page.handleJavaScriptDialog requires Page.enable to be active BEFORE
+// the dialog opens (calling Page.enable after a modal is already open deadlocks
+// on the frozen renderer thread). Arming before the triggering click/exec lets
+// Chrome emit Page.javascriptDialogOpening and handle the modal immediately.
+const dialogArms = new Map();
+function clearDialogArm(tabId, detach = true) {
+  const arm = dialogArms.get(tabId);
+  if (!arm) return false;
+  clearTimeout(arm.timer);
+  dialogArms.delete(tabId);
+  if (detach) dbgDetach(tabId).catch(() => {});
+  return true;
+}
+function onDialogEvent(source, method) {
+  if (method !== 'Page.javascriptDialogOpening' || source.tabId == null) return;
+  const tabId = source.tabId;
+  const arm = dialogArms.get(tabId);
+  if (!arm) return;
+  clearTimeout(arm.timer);
+  dialogArms.delete(tabId);
+  const args = { accept: arm.accept };
+  if (arm.accept && arm.promptText != null) args.promptText = arm.promptText;
+  dbg({ tabId }, 'Page.handleJavaScriptDialog', args)
+    .catch(() => {})
+    .finally(() => dbgDetach(tabId).catch(() => {}));
+}
+chrome.debugger.onEvent.addListener(onDialogEvent);
 // Held CDP overrides that persist while the debugger stays attached (emulate_media, emulate).
 // Tracked so we don't stack refcounts on repeat calls and can release on reset.
 const mediaEmu = new Set(); // tabIds with a held setEmulatedMedia override
@@ -265,6 +294,7 @@ chrome.debugger.onDetach.addListener((source) => {
   dbgRefs.delete(source.tabId);
   mediaEmu.delete(source.tabId);
   deviceEmu.delete(source.tabId);
+  clearDialogArm(source.tabId, false);
   if (dbgNet && dbgNet.tabId === source.tabId) dbgNet = null;
 });
 
@@ -1184,19 +1214,27 @@ async function handle(action, p) {
       if (p.action !== 'accept' && p.action !== 'dismiss') {
         throw new Error('handle_dialog: action must be "accept" or "dismiss"');
       }
+      const accept = p.action === 'accept';
+      const promptText = accept && p.promptText != null ? String(p.promptText) : null;
+      const timeoutMs = Number.isFinite(p.timeoutMs) && p.timeoutMs > 0 ? Math.min(p.timeoutMs, 120000) : 30000;
+      const existing = dialogArms.get(tabId);
+      if (existing) {
+        clearTimeout(existing.timer);
+        existing.accept = accept;
+        existing.promptText = promptText;
+        existing.timer = setTimeout(() => clearDialogArm(tabId, true), timeoutMs);
+        return { ok: true, armed: true, action: p.action, ...(promptText != null ? { promptText } : {}) };
+      }
       await dbgAttach(tabId);
       try {
-        // Do NOT call Page.enable here: Page.enable waits on the renderer main thread,
-        // which is blocked while a native JS modal dialog (alert/confirm/prompt) is open.
-        // Page.handleJavaScriptDialog is handled browser-side and works immediately.
-        const accept = p.action === 'accept';
-        const args = { accept };
-        if (accept && p.promptText != null) args.promptText = String(p.promptText);
-        await dbg({ tabId }, 'Page.handleJavaScriptDialog', args);
-        return { ok: true, action: p.action, ...(accept && p.promptText != null ? { promptText: String(p.promptText) } : {}) };
-      } finally {
+        await dbg({ tabId }, 'Page.enable', {});
+      } catch (e) {
         await dbgDetach(tabId);
+        throw e;
       }
+      const timer = setTimeout(() => clearDialogArm(tabId, true), timeoutMs);
+      dialogArms.set(tabId, { accept, promptText, timer });
+      return { ok: true, armed: true, action: p.action, ...(promptText != null ? { promptText } : {}) };
     }
 
     case 'emulate': {

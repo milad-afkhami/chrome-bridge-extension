@@ -622,9 +622,10 @@ server.registerTool('fill_form',
 server.registerTool('handle_dialog',
   {
     description:
-      'Accept or dismiss an active native browser JavaScript dialog (alert, confirm, prompt, beforeunload) ' +
-      'on a tab via the DevTools protocol so modal dialogs do not block scripting. Briefly shows the ' +
-      '"being debugged" banner, then detaches.',
+      'Arm a one-shot handler to automatically accept or dismiss the next native browser JavaScript ' +
+      'dialog (alert, confirm, prompt, beforeunload) on a tab via the DevTools protocol. Call this ' +
+      'immediately BEFORE the click/action that opens the dialog so modal dialogs never wedge scripting. ' +
+      'Detaches automatically once the dialog is handled (or after timeout).',
     inputSchema: {
       tabId: z.number().describe('Target tab id from list_tabs (required).'),
       action: z.enum(['accept', 'dismiss']).describe('"accept" (OK) or "dismiss" (Cancel).'),
